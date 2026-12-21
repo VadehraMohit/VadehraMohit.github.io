@@ -1,0 +1,37 @@
+name: restore-binary-assets
+on:
+  push:
+    branches: [main]
+    paths:
+      - '_bin/**'
+permissions:
+  contents: write
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decode binary assets
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          find _bin -type f -name '*.b64' | sort | while read -r f; do
+            rel="${f#_bin/}"
+            out="${rel%.b64}"
+            mkdir -p "$(dirname "$out")"
+            base64 -d "$f" > "$out"
+            echo "restored $out $(sha256sum "$out" | cut -d' ' -f1)"
+          done
+          rm -rf _bin
+          sha256sum -c _verify/SHA256SUMS.txt || { echo "checksum mismatch"; exit 1; }
+          rm -rf _verify
+          rm -f .github/workflows/restore-binary-assets.yml
+          rmdir .github/workflows .github 2>/dev/null || true
+      - name: Commit restored assets
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Restore binary site assets (IBM Plex Mono fonts) and remove staging files"
+          git push origin HEAD:main

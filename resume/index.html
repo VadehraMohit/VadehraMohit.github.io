@@ -19,22 +19,47 @@
 <meta property="og:image:alt" content="Mohit Vadehra — Incident command, threat hunting and applied AI defence. Sydney, NSW.">
 <meta property="og:locale" content="en_AU">
 <meta property="og:url" content="https://vadehramohit.github.io/resume/">
+<meta property="og:site_name" content="Mohit Vadehra">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Mohit Vadehra — Resume">
 <meta name="twitter:description" content="Resume of Mohit Vadehra, a Sydney-based DFIR and incident response lead. Experience, skills, certifications and education.">
 <meta name="twitter:image" content="https://vadehramohit.github.io/og.png">
 <meta name="twitter:image:alt" content="Mohit Vadehra — Incident command, threat hunting and applied AI defence. Sydney, NSW.">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="manifest" href="/site.webmanifest">
 <link rel="preload" href="/fonts/PlusJakartaSans-Variable.woff" as="font" type="font/woff" crossorigin>
 <link rel="preload" href="/fonts/Fraunces-Variable.woff" as="font" type="font/woff" crossorigin>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "ProfilePage",
+  "name": "Mohit Vadehra — Resume",
+  "url": "https://vadehramohit.github.io/resume/",
+  "inLanguage": "en-AU",
+  "mainEntity": {
+    "@type": "Person",
+    "name": "Mohit Vadehra",
+    "url": "https://vadehramohit.github.io/",
+    "jobTitle": "Lead CSOC Analyst – USDS",
+    "sameAs": [
+      "https://www.linkedin.com/in/mvadehra",
+      "https://github.com/VadehraMohit"
+    ]
+  }
+}
+</script>
 <style>
+*,*::before,*::after{box-sizing:border-box}
 @font-face{font-family:"Plus Jakarta Sans";src:url("/fonts/PlusJakartaSans-Variable.woff") format("woff");font-weight:200 800;font-style:normal;font-display:swap}
 @font-face{font-family:"Fraunces";src:url("/fonts/Fraunces-Variable.woff") format("woff");font-weight:100 900;font-style:normal;font-display:swap}
-.skip{position:absolute;left:16px;top:-60px;z-index:100;background:#88B8A2;color:#0E1512;padding:10px 16px;border-radius:6px;font-weight:600;text-decoration:none}
-.skip:focus{top:12px}
+html,body{max-width:100%;overflow-x:clip}
+:focus-visible{outline:2px solid #3d6b58;outline-offset:3px}
+main:focus{outline:none}
+.skip{position:absolute;left:16px;top:-120px;z-index:100;background:#88B8A2;color:#0E1512;padding:10px 16px;border-radius:6px;font-weight:600;text-decoration:none;min-height:44px;display:inline-flex;align-items:center}
+.skip:focus,.skip:focus-visible{top:12px}
 body.resume{color:#1a1a1a;color-scheme:light;background:#e7e1d6;margin:0;font-family:"Plus Jakarta Sans",Liberation Sans,Calibri,Arial,sans-serif;font-size:10.25pt;line-height:1.3}
 .resume a{color:inherit}
 .toolbar{flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;width:min(190mm,100% - 24px);margin:16px auto 0;display:flex}
@@ -42,11 +67,11 @@ body.resume{color:#1a1a1a;color-scheme:light;background:#e7e1d6;margin:0;font-fa
 .print-btn{appearance:none;color:#0E1512;min-height:44px;font:inherit;cursor:pointer;background:#88B8A2;border:0;border-radius:999px;padding:0 16px;font-weight:700}
 .print-btn:hover{background:#9BC7B3}
 .hint{color:#3f3a34;width:min(190mm,100% - 24px);margin:8px auto 0;font-size:.85rem}
-.sheet{color:#1a1a1a;background:#fffcf8;width:min(190mm,100% - 24px);margin:14px auto 40px;padding:12mm 13mm 14mm;box-shadow:0 18px 50px #3224121f}
+.sheet{color:#1a1a1a;background:#fffcf8;width:min(190mm,100% - 24px);max-width:100%;margin:14px auto 40px;padding:12mm 13mm 14mm;box-shadow:0 18px 50px #3224121f}
 .sheet header h1{letter-spacing:-.03em;margin:0;font-family:"Fraunces",Georgia,Times New Roman,serif;font-size:22pt;font-weight:560;line-height:1.05}
 .sheet .title{margin:3px 0 0;font-size:11.5pt}
-.sheet .meta{flex-wrap:wrap;gap:4px 14px;margin:6px 0 0;display:flex}
-.sheet .meta a{text-underline-offset:2px;text-decoration:underline}
+.sheet .meta{flex-wrap:wrap;align-items:center;gap:0 14px;margin:6px 0 0;display:flex}
+.sheet .meta a{text-underline-offset:2px;text-decoration:underline;display:inline-flex;align-items:center;min-height:44px}
 .rule{background:#1a1a1a;border:0;height:1px;margin:8px 0}
 .sheet h2{letter-spacing:.08em;text-transform:uppercase;margin:8px 0 3px;font-family:"Plus Jakarta Sans",Liberation Sans,Arial,sans-serif;font-size:10.5pt;font-weight:750;line-height:1.2}
 .sheet .summary{margin:0}
@@ -62,19 +87,20 @@ body.resume{color:#1a1a1a;color-scheme:light;background:#e7e1d6;margin:0;font-fa
 .skill-line{margin:0 0 3px}
 .skill-line strong{font-weight:750}
 .cert-line,.edu-line{margin:0 0 2px}
-@media (width<=640px){.sheet .dates{white-space:normal}}
+@media (width<=640px){.sheet{padding:8mm 6mm 10mm}.sheet .dates{white-space:normal}.sheet .meta{flex-direction:column;align-items:flex-start;gap:0}}
 @page{size:A4;margin:11mm 12mm 12mm}
-@media print{body.resume{background:#fff}.screen-only{display:none!important}.sheet{width:auto;box-shadow:none;background:#fff;margin:0;padding:0}.sheet a{text-decoration:none}}
+@media print{body.resume{background:#fff}.skip,.screen-only{display:none!important}.sheet{width:auto;box-shadow:none;background:#fff;margin:0;padding:0}.sheet a{text-decoration:none;min-height:0}}
 </style>
 </head>
 <body class="resume">
 <a class="skip" href="#content">Skip to content</a>
-<div class="toolbar screen-only">
+<nav class="toolbar screen-only" aria-label="Resume tools">
   <a href="/">← Mohit's site</a>
   <button class="print-btn" type="button" id="print-resume">Print / Save as PDF</button>
-</div>
+</nav>
 <p class="hint screen-only">Use A4. In the print dialog, turn off browser headers and footers for a clean page.</p>
-<article class="sheet" id="content">
+<main id="content" tabindex="-1">
+<article class="sheet">
   <header>
     <h1>Mohit Vadehra</h1>
     <p class="title">DFIR &amp; Incident Response Lead</p>
@@ -176,6 +202,7 @@ body.resume{color:#1a1a1a;color-scheme:light;background:#e7e1d6;margin:0;font-fa
     <p class="edu-line"><strong>B.Tech – M.Tech (Biotechnology)</strong> — Jaypee Institute of Information Technology, Noida · 2011 – 2016</p>
   </section>
 </article>
+</main>
 <script>document.getElementById('print-resume')?.addEventListener('click',()=>{window.print()});</script>
 </body>
 </html>

@@ -1,12 +1,19 @@
 (() => {
   "use strict";
 
+  const APPEND_TARGET = "__append__";
+  const SKIP_TARGET = "__skip__";
+  const MAX_RENDERED_ROWS = 200;
+
   const state = {
     providers: [],
     selectedProviderId: "openai",
-    upload: null, // UploadResponse
+    enrichmentMode: "auto",
+    upload: null,
     jobId: null,
     jobStatus: "idle",
+    canResume: false,
+    selectedContextCols: new Set(),
     rows: [],
     filter: "all",
     eventSource: null,
@@ -20,10 +27,18 @@
     fileSummary: document.getElementById("fileSummary"),
     fileName: document.getElementById("fileName"),
     fileRowCount: document.getElementById("fileRowCount"),
+    linkedinNotice: document.getElementById("linkedinNotice"),
     columnMapping: document.getElementById("columnMapping"),
     sheetSelect: document.getElementById("sheetSelect"),
     nameColSelect: document.getElementById("nameColSelect"),
     urlColSelect: document.getElementById("urlColSelect"),
+    contextChips: document.getElementById("contextChips"),
+    targetSummaryMeta: document.getElementById("targetSummaryMeta"),
+    targetNameSelect: document.getElementById("targetNameSelect"),
+    targetTitleSelect: document.getElementById("targetTitleSelect"),
+    targetCompanySelect: document.getElementById("targetCompanySelect"),
+    targetLocationSelect: document.getElementById("targetLocationSelect"),
+    modeButtons: Array.from(document.querySelectorAll(".mode-btn")),
     providerCards: document.getElementById("providerCards"),
     providerDocsLink: document.getElementById("providerDocsLink"),
     modelSelect: document.getElementById("modelSelect"),
@@ -31,6 +46,8 @@
     customModelInput: document.getElementById("customModelInput"),
     apiKeyInput: document.getElementById("apiKeyInput"),
     toggleKeyBtn: document.getElementById("toggleKeyBtn"),
+    maxRowsInput: document.getElementById("maxRowsInput"),
+    flushIntervalInput: document.getElementById("flushIntervalInput"),
     delayMinInput: document.getElementById("delayMinInput"),
     delayMaxInput: document.getElementById("delayMaxInput"),
     timeoutInput: document.getElementById("timeoutInput"),
@@ -40,6 +57,7 @@
     playwrightStatusTag: document.getElementById("playwrightStatusTag"),
     errorBanner: document.getElementById("errorBanner"),
     startBtn: document.getElementById("startBtn"),
+    resumeBtn: document.getElementById("resumeBtn"),
     cancelBtn: document.getElementById("cancelBtn"),
     downloadBtn: document.getElementById("downloadBtn"),
     jobSubtitle: document.getElementById("jobSubtitle"),
@@ -52,6 +70,7 @@
     progressPct: document.getElementById("progressPct"),
     progressBar: document.getElementById("progressBar"),
     progressFill: document.getElementById("progressFill"),
+    checkpointNote: document.getElementById("checkpointNote"),
     resultsBody: document.getElementById("resultsBody"),
     filterPills: Array.from(document.querySelectorAll(".filter-pill")),
   };
@@ -76,20 +95,47 @@
     els.errorBanner.classList.remove("hidden");
   }
 
-  function updateStartButtonState() {
-    const hasFile = Boolean(state.jobId && els.urlColSelect.value);
-    const hasKey = Boolean(els.apiKeyInput.value.trim());
-    const running = state.jobStatus === "running";
-    els.startBtn.disabled = !(hasFile && hasKey) || running;
+  function currentSheet() {
+    if (!state.upload) return null;
+    return (
+      state.upload.sheets.find((s) => s.sheet_name === els.sheetSelect.value) ||
+      state.upload.sheets[0] ||
+      null
+    );
   }
 
-  function setStatusPill(status) {
+  function setEnrichmentMode(mode) {
+    state.enrichmentMode = mode;
+    els.modeButtons.forEach((btn) => {
+      const active = btn.dataset.mode === mode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    });
+    updateActionButtons();
+  }
+
+  function updateActionButtons() {
+    const hasUrl = Boolean(els.urlColSelect.value);
+    const hasName = Boolean(els.nameColSelect.value);
+    const validInput =
+      state.enrichmentMode === "direct_fetch" ? hasUrl : hasUrl || hasName;
+    const hasKey = Boolean(els.apiKeyInput.value.trim());
+    const running = state.jobStatus === "running";
+
+    els.startBtn.disabled = !(Boolean(state.jobId) && validInput && hasKey) || running;
+    els.cancelBtn.classList.toggle("hidden", !running);
+    els.resumeBtn.classList.toggle("hidden", !(state.canResume && !running));
+    els.resumeBtn.disabled = !hasKey || running;
+  }
+
+  function setStatusPill(status, canResume) {
     state.jobStatus = status;
+    if (typeof canResume === "boolean") {
+      state.canResume = canResume;
+    }
     els.jobStatusPill.textContent = status === "idle" ? "Ready" : status;
     els.jobStatusPill.className = `status-pill status-${status}`;
-    const isRunning = status === "running";
-    els.cancelBtn.classList.toggle("hidden", !isRunning);
-    updateStartButtonState();
+    updateActionButtons();
   }
 
   function updateStats(stats) {
@@ -98,6 +144,7 @@
     const succeeded = stats.succeeded || 0;
     const blocked = (stats.blocked || 0) + (stats.skipped || 0);
     const errors = stats.errors || 0;
+    const pending = stats.pending || 0;
 
     els.statTotal.textContent = String(total);
     els.statSucceeded.textContent = String(succeeded);
@@ -113,12 +160,14 @@
       els.progressText.textContent = "Waiting for upload";
     } else if (state.jobStatus === "running") {
       els.progressText.textContent = `Processing row ${Math.min(completed + 1, total)} of ${total}…`;
+    } else if (state.jobStatus === "completed" && pending > 0) {
+      els.progressText.textContent = `Pilot batch finished (${completed}/${total} done; ${pending} pending — click Resume)`;
     } else if (state.jobStatus === "completed") {
       els.progressText.textContent = `Completed ${completed} of ${total} rows`;
     } else if (state.jobStatus === "cancelled") {
-      els.progressText.textContent = `Cancelled after ${completed} of ${total} rows (partial file ready)`;
+      els.progressText.textContent = `Paused after ${completed} of ${total} rows (${pending} pending — partial .xlsx ready)`;
     } else {
-      els.progressText.textContent = `${total} rows ready for extraction`;
+      els.progressText.textContent = `${total} rows ready (${state.enrichmentMode.replace("_", " ")} mode)`;
     }
   }
 
@@ -154,11 +203,19 @@
       return;
     }
 
-    const html = filtered
+    const visible = filtered.slice(0, MAX_RENDERED_ROWS);
+    const html = visible
       .map((row) => {
-        const safeUrl = escapeHtml(row.input_url || "");
+        const displayUrl = row.source_url || row.input_url || "";
+        const safeUrl = escapeHtml(displayUrl);
+        let urlLabel = displayUrl;
+        try {
+          if (displayUrl) urlLabel = new URL(displayUrl).hostname.replace(/^www\./, "");
+        } catch (_e) {
+          // keep raw label
+        }
         const urlMarkup = safeUrl
-          ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" title="${safeUrl}">${safeUrl}</a>`
+          ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" title="${safeUrl}">${escapeHtml(urlLabel)}</a>`
           : `<span class="muted">—</span>`;
         const confBadge = row.confidence
           ? ` <span class="muted small">(${escapeHtml(row.confidence)})</span>`
@@ -168,18 +225,23 @@
           <tr>
             <td>${escapeHtml(row.row_index)}</td>
             <td>${escapeHtml(row.input_name || "—")}</td>
-            <td class="url-cell">${urlMarkup}</td>
             <td>${escapeHtml(row.extracted_name || "—")}</td>
             <td>${escapeHtml(row.extracted_title || "—")}</td>
             <td>${escapeHtml(row.extracted_company || "—")}</td>
             <td>${escapeHtml(row.extracted_location || "—")}</td>
+            <td class="url-cell">${urlMarkup}</td>
             <td><span class="status-pill status-${escapeHtml(row.status)}">${escapeHtml(row.status)}</span>${confBadge}</td>
             <td class="notes-cell">${escapeHtml(row.notes || "")}</td>
           </tr>`;
       })
       .join("");
 
-    els.resultsBody.innerHTML = html;
+    const overflowNote =
+      filtered.length > MAX_RENDERED_ROWS
+        ? `<tr class="empty-row"><td colspan="9" class="muted small" style="text-align:center;padding:8px;">Showing first ${MAX_RENDERED_ROWS} of ${filtered.length} matching rows. All rows are written to your downloaded .xlsx file.</td></tr>`
+        : "";
+
+    els.resultsBody.innerHTML = html + overflowNote;
   }
 
   function renderProviders() {
@@ -221,6 +283,74 @@
     els.customModelField.classList.add("hidden");
   }
 
+  function renderContextChips(sheet) {
+    const nameCol = els.nameColSelect.value;
+    const urlCol = els.urlColSelect.value;
+    const emptySet = new Set(sheet.empty_columns || []);
+    const candidates = sheet.headers.filter(
+      (h) => h !== nameCol && h !== urlCol && !emptySet.has(h)
+    );
+
+    if (candidates.length === 0) {
+      els.contextChips.innerHTML = `<span class="muted small">No extra context columns detected.</span>`;
+      return;
+    }
+
+    els.contextChips.innerHTML = candidates
+      .map((col) => {
+        const sel = state.selectedContextCols.has(col) ? "selected" : "";
+        return `<button type="button" class="chip ${sel}" data-col="${escapeHtml(col)}">${escapeHtml(col)}</button>`;
+      })
+      .join("");
+
+    els.contextChips.querySelectorAll(".chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const col = chip.dataset.col;
+        if (state.selectedContextCols.has(col)) {
+          state.selectedContextCols.delete(col);
+          chip.classList.remove("selected");
+        } else {
+          state.selectedContextCols.add(col);
+          chip.classList.add("selected");
+        }
+      });
+    });
+  }
+
+  function populateTargetDropdowns(sheet) {
+    const detected = sheet.detected_target_columns || {};
+    const fields = [
+      { key: "name", el: els.targetNameSelect, defaultLabel: 'Append "Extracted Name"' },
+      { key: "title", el: els.targetTitleSelect, defaultLabel: 'Append "Extracted Title"' },
+      { key: "company", el: els.targetCompanySelect, defaultLabel: 'Append "Extracted Company"' },
+      { key: "location", el: els.targetLocationSelect, defaultLabel: 'Append "Extracted Location"' },
+    ];
+
+    let directCount = 0;
+    fields.forEach(({ key, el, defaultLabel }) => {
+      const opts = [
+        `<option value="${APPEND_TARGET}">${escapeHtml(defaultLabel)}</option>`,
+        `<option value="${SKIP_TARGET}">Skip (do not write)</option>`,
+      ].concat(
+        sheet.headers.map(
+          (h) => `<option value="${escapeHtml(h)}">Existing: ${escapeHtml(h)}</option>`
+        )
+      );
+      el.innerHTML = opts.join("");
+      if (detected[key]) {
+        el.value = detected[key];
+        directCount += 1;
+      } else {
+        el.value = APPEND_TARGET;
+      }
+    });
+
+    els.targetSummaryMeta.textContent =
+      directCount > 0
+        ? `${directCount} existing column${directCount === 1 ? "" : "s"} mapped`
+        : "Append standard columns";
+  }
+
   function renderPreviewRows(sheet) {
     const nameCol = els.nameColSelect.value;
     const urlCol = els.urlColSelect.value;
@@ -232,9 +362,17 @@
       notes: "Preview (ready to run)",
     }));
 
-    updateStats({ total: sheet.row_count, completed: 0, succeeded: 0, blocked: 0, skipped: 0, errors: 0 });
+    updateStats({
+      total: sheet.row_count,
+      completed: 0,
+      succeeded: 0,
+      blocked: 0,
+      skipped: 0,
+      errors: 0,
+      pending: sheet.row_count,
+    });
     renderTable();
-    updateStartButtonState();
+    updateActionButtons();
   }
 
   function populateSheetControls(sheetName) {
@@ -244,7 +382,7 @@
       state.upload.sheets[0];
     if (!sheet) return;
 
-    els.fileRowCount.textContent = `${sheet.row_count} row${sheet.row_count === 1 ? "" : "s"}`;
+    els.fileRowCount.textContent = `${sheet.row_count.toLocaleString()} row${sheet.row_count === 1 ? "" : "s"}`;
 
     const nameOptions = [`<option value="">(None — URL only)</option>`].concat(
       sheet.headers.map((h) => `<option value="${escapeHtml(h)}">${escapeHtml(h)}</option>`)
@@ -254,14 +392,29 @@
       els.nameColSelect.value = sheet.detected_name_column;
     }
 
-    const urlOptions = sheet.headers.map(
-      (h) => `<option value="${escapeHtml(h)}">${escapeHtml(h)}</option>`
+    const urlOptions = [`<option value="">(None — Name + Web Search)</option>`].concat(
+      sheet.headers.map((h) => `<option value="${escapeHtml(h)}">${escapeHtml(h)}</option>`)
     );
     els.urlColSelect.innerHTML = urlOptions.join("");
     if (sheet.detected_url_column) {
       els.urlColSelect.value = sheet.detected_url_column;
     }
 
+    state.selectedContextCols = new Set(sheet.detected_context_columns || []);
+    renderContextChips(sheet);
+    populateTargetDropdowns(sheet);
+
+    const liPct = Math.round((sheet.linkedin_url_ratio || 0) * 100);
+    if (liPct >= 50) {
+      els.linkedinNotice.textContent = `Detected ${liPct}% LinkedIn URLs — switched to ${
+        sheet.recommended_enrichment_mode === "web_search" ? "Web Search" : "Auto"
+      } mode (public web search using Name + context hints, never bypassing logins).`;
+      els.linkedinNotice.classList.remove("hidden");
+    } else {
+      els.linkedinNotice.classList.add("hidden");
+    }
+
+    setEnrichmentMode(sheet.recommended_enrichment_mode || "auto");
     renderPreviewRows(sheet);
   }
 
@@ -269,6 +422,7 @@
     closeEventSource();
     state.upload = data;
     state.jobId = data.job_id;
+    state.canResume = false;
     showError("");
     updateDownloadButton(false);
 
@@ -280,13 +434,13 @@
     els.sheetSelect.innerHTML = data.sheets
       .map(
         (s) =>
-          `<option value="${escapeHtml(s.sheet_name)}">${escapeHtml(s.sheet_name)} (${s.row_count} rows)</option>`
+          `<option value="${escapeHtml(s.sheet_name)}">${escapeHtml(s.sheet_name)} (${s.row_count.toLocaleString()} rows)</option>`
       )
       .join("");
     els.sheetSelect.value = data.default_sheet;
 
-    setStatusPill("uploaded");
-    els.jobSubtitle.textContent = `Loaded ${data.filename}. Confirm columns, enter your API key, and click Start Extraction.`;
+    setStatusPill("uploaded", false);
+    els.jobSubtitle.textContent = `Loaded ${data.filename}. Confirm mapping, enter your API key, and start extraction.`;
     populateSheetControls(data.default_sheet);
   }
 
@@ -340,7 +494,7 @@
     es.addEventListener("snapshot", (evt) => {
       const snap = JSON.parse(evt.data);
       state.rows = snap.rows || [];
-      setStatusPill(snap.status);
+      setStatusPill(snap.status, Boolean(snap.can_resume));
       updateStats(snap.stats || {});
       updateDownloadButton(Boolean(snap.has_output));
       renderTable();
@@ -348,7 +502,7 @@
 
     es.addEventListener("job_status", (evt) => {
       const data = JSON.parse(evt.data);
-      if (data.status) setStatusPill(data.status);
+      if (data.status) setStatusPill(data.status, Boolean(data.can_resume));
       if (data.stats) updateStats(data.stats);
       if (typeof data.has_output === "boolean") updateDownloadButton(data.has_output);
     });
@@ -371,16 +525,22 @@
 
     es.addEventListener("done", (evt) => {
       const data = JSON.parse(evt.data);
-      setStatusPill(data.status || "completed");
+      setStatusPill(data.status || "completed", Boolean(data.can_resume));
       if (data.stats) updateStats(data.stats);
       updateDownloadButton(Boolean(data.has_output));
       if (data.error_message) {
         showError(data.error_message);
       }
-      els.jobSubtitle.textContent =
-        data.status === "cancelled"
-          ? "Job cancelled cleanly. Your partial enriched Excel file is ready to download."
-          : "Extraction complete. Download your enriched Excel file below.";
+      if (data.status === "cancelled") {
+        els.jobSubtitle.textContent =
+          "Job paused cleanly. Download your partial .xlsx or click Resume Pending to continue.";
+      } else if (data.can_resume) {
+        els.jobSubtitle.textContent =
+          "Pilot batch finished. Inspect results, download .xlsx, or click Resume Pending for remaining rows.";
+      } else {
+        els.jobSubtitle.textContent =
+          "Extraction complete. Download your enriched Excel file below.";
+      }
       closeEventSource();
     });
 
@@ -391,6 +551,12 @@
     };
   }
 
+  function getSelectedModel() {
+    return els.modelSelect.value === "__custom__"
+      ? els.customModelInput.value.trim()
+      : els.modelSelect.value;
+  }
+
   async function startJob() {
     showError("");
     if (!state.jobId) {
@@ -398,11 +564,7 @@
       return;
     }
 
-    const modelVal =
-      els.modelSelect.value === "__custom__"
-        ? els.customModelInput.value.trim()
-        : els.modelSelect.value;
-
+    const modelVal = getSelectedModel();
     if (!modelVal) {
       showError("Please enter a model ID.");
       return;
@@ -414,10 +576,21 @@
       return;
     }
 
+    const flushEvery = Math.max(1, Number(els.flushIntervalInput.value) || 10);
+    els.checkpointNote.textContent = `JSON checkpoint saves every row; Excel flushes every ${flushEvery} rows & on finish.`;
+
     const body = {
       sheet_name: els.sheetSelect.value,
       name_column: els.nameColSelect.value || null,
-      url_column: els.urlColSelect.value,
+      url_column: els.urlColSelect.value || null,
+      context_columns: Array.from(state.selectedContextCols),
+      target_columns: {
+        name: els.targetNameSelect.value || APPEND_TARGET,
+        title: els.targetTitleSelect.value || APPEND_TARGET,
+        company: els.targetCompanySelect.value || APPEND_TARGET,
+        location: els.targetLocationSelect.value || APPEND_TARGET,
+      },
+      enrichment_mode: state.enrichmentMode,
       provider: state.selectedProviderId,
       model: modelVal,
       api_key: apiKey,
@@ -425,13 +598,15 @@
       delay_max_sec: Number(els.delayMaxInput.value) || 0,
       row_timeout_sec: Number(els.timeoutInput.value) || 45,
       max_retries: Number(els.retriesInput.value) || 0,
+      max_rows: Math.max(0, Number(els.maxRowsInput.value) || 0),
+      excel_flush_interval: flushEvery,
       respect_robots_txt: els.robotsCheckbox.checked,
       use_playwright_fallback: els.playwrightCheckbox.checked,
     };
 
     try {
-      setStatusPill("running");
-      els.jobSubtitle.textContent = `Running with ${state.selectedProviderId} (${modelVal})…`;
+      setStatusPill("running", false);
+      els.jobSubtitle.textContent = `Running (${state.enrichmentMode.replace("_", " ")}) with ${state.selectedProviderId} · ${modelVal}…`;
       const resp = await fetch(`/api/jobs/${encodeURIComponent(state.jobId)}/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -439,7 +614,7 @@
       });
       const payload = await resp.json();
       if (!resp.ok) {
-        setStatusPill("uploaded");
+        setStatusPill("uploaded", false);
         throw new Error(payload.detail || "Could not start job.");
       }
 
@@ -452,6 +627,48 @@
     }
   }
 
+  async function resumeJob() {
+    showError("");
+    if (!state.jobId) return;
+    const apiKey = els.apiKeyInput.value.trim();
+    if (!apiKey) {
+      showError("Please enter your API key to resume pending rows.");
+      return;
+    }
+
+    const modelVal = getSelectedModel();
+    const body = {
+      api_key: apiKey,
+      provider: state.selectedProviderId,
+      model: modelVal || undefined,
+      enrichment_mode: state.enrichmentMode,
+      max_rows: Math.max(0, Number(els.maxRowsInput.value) || 0),
+      excel_flush_interval: Math.max(1, Number(els.flushIntervalInput.value) || 10),
+    };
+
+    try {
+      setStatusPill("running", false);
+      els.jobSubtitle.textContent = `Resuming pending rows with ${state.selectedProviderId} · ${modelVal}…`;
+      const resp = await fetch(`/api/jobs/${encodeURIComponent(state.jobId)}/resume`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const payload = await resp.json();
+      if (!resp.ok) {
+        setStatusPill("cancelled", true);
+        throw new Error(payload.detail || "Could not resume job.");
+      }
+
+      state.rows = payload.rows || [];
+      updateStats(payload.stats || {});
+      renderTable();
+      connectSse(state.jobId);
+    } catch (err) {
+      showError(err.message || "Failed to resume job.");
+    }
+  }
+
   async function cancelJob() {
     if (!state.jobId) return;
     els.cancelBtn.disabled = true;
@@ -459,7 +676,7 @@
       await fetch(`/api/jobs/${encodeURIComponent(state.jobId)}/cancel`, {
         method: "POST",
       });
-    } catch (err) {
+    } catch (_err) {
       showError("Could not cancel job.");
     } finally {
       els.cancelBtn.disabled = false;
@@ -478,13 +695,11 @@
 
       if (healthResp.ok) {
         const health = await healthResp.json();
-        if (health.playwright_installed) {
-          els.playwrightStatusTag.textContent = "installed";
-        } else {
-          els.playwrightStatusTag.textContent = "optional · not installed";
-        }
+        els.playwrightStatusTag.textContent = health.playwright_installed
+          ? "installed"
+          : "optional · not installed";
       }
-    } catch (err) {
+    } catch (_err) {
       showError("Could not reach local Profile Filler backend.");
     }
   }
@@ -517,27 +732,47 @@
     e.target.value = "";
   });
 
-  els.changeFileBtn.addEventListener("click", () => {
-    els.fileInput.click();
-  });
-
+  els.changeFileBtn.addEventListener("click", () => els.fileInput.click());
   els.loadSampleBtn.addEventListener("click", loadSample);
 
   els.sheetSelect.addEventListener("change", () => {
     populateSheetControls(els.sheetSelect.value);
   });
+
   els.nameColSelect.addEventListener("change", () => {
-    if (state.jobStatus === "uploaded" && state.upload) {
-      const sheet = state.upload.sheets.find((s) => s.sheet_name === els.sheetSelect.value);
-      if (sheet) renderPreviewRows(sheet);
+    const sheet = currentSheet();
+    if (sheet) {
+      renderContextChips(sheet);
+      if (state.jobStatus === "uploaded") renderPreviewRows(sheet);
     }
+    updateActionButtons();
   });
+
   els.urlColSelect.addEventListener("change", () => {
-    if (state.jobStatus === "uploaded" && state.upload) {
-      const sheet = state.upload.sheets.find((s) => s.sheet_name === els.sheetSelect.value);
-      if (sheet) renderPreviewRows(sheet);
+    const sheet = currentSheet();
+    if (sheet) {
+      renderContextChips(sheet);
+      if (state.jobStatus === "uploaded") renderPreviewRows(sheet);
     }
-    updateStartButtonState();
+    updateActionButtons();
+  });
+
+  els.modeButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setEnrichmentMode(btn.dataset.mode);
+      const sheet = currentSheet();
+      if (sheet && state.jobStatus === "uploaded") {
+        updateStats({
+          total: sheet.row_count,
+          completed: 0,
+          succeeded: 0,
+          blocked: 0,
+          skipped: 0,
+          errors: 0,
+          pending: sheet.row_count,
+        });
+      }
+    });
   });
 
   els.modelSelect.addEventListener("change", () => {
@@ -546,13 +781,13 @@
     if (isCustom) els.customModelInput.focus();
   });
 
-  els.apiKeyInput.addEventListener("input", updateStartButtonState);
+  els.apiKeyInput.addEventListener("input", updateActionButtons);
   els.toggleKeyBtn.addEventListener("click", () => {
-    const isPwd = els.apiKeyInput.type === "password";
-    els.apiKeyInput.type = isPwd ? "text" : "password";
+    els.apiKeyInput.type = els.apiKeyInput.type === "password" ? "text" : "password";
   });
 
   els.startBtn.addEventListener("click", startJob);
+  els.resumeBtn.addEventListener("click", resumeJob);
   els.cancelBtn.addEventListener("click", cancelJob);
 
   els.filterPills.forEach((pill) => {

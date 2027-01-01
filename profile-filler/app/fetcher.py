@@ -76,6 +76,60 @@ _AUTH_WALL_SIGNATURES = (
 
 _RETRYABLE_STATUSES = {429, 503}
 
+_LOGIN_WALLED_HOSTS = (
+    "linkedin.com",
+    "facebook.com",
+    "instagram.com",
+)
+
+
+def is_likely_login_walled_url(raw_url: str) -> Tuple[bool, str]:
+    """Identify URLs known to require authentication (e.g. LinkedIn / Recruiter) before fetching."""
+    normalized = normalize_url(raw_url)
+    if not normalized:
+        return False, ""
+    parsed = urlparse(normalized)
+    host = parsed.netloc.lower()
+    path = parsed.path.lower()
+
+    if host == "linkedin.com" or host.endswith(".linkedin.com"):
+        if "/recruiter/" in path or "/talent/" in path:
+            return True, "LinkedIn Recruiter URL (private login-gated link)"
+        return True, "LinkedIn URL (login-walled for unauthenticated requests)"
+
+    for gated_host in _LOGIN_WALLED_HOSTS:
+        if host == gated_host or host.endswith(f".{gated_host}"):
+            return True, f"Login-gated platform ({host})"
+
+    for pattern in _AUTH_URL_PATTERNS:
+        if pattern in path:
+            return True, f"Authentication URL path ({pattern})"
+
+    return False, ""
+
+
+def extract_url_slug_hint(raw_url: str) -> str:
+    """Extract a clean, human-readable profile slug hint from a URL when helpful for disambiguation."""
+    normalized = normalize_url(raw_url)
+    if not normalized:
+        return ""
+    parsed = urlparse(normalized)
+    host = parsed.netloc.lower()
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    if not segments:
+        return ""
+
+    if host == "linkedin.com" or host.endswith(".linkedin.com"):
+        first = segments[0].lower()
+        if first in {"in", "pub"} and len(segments) >= 2:
+            slug = segments[1].strip()
+            return f"LinkedIn public slug: {slug}"
+        if first == "recruiter":
+            return "LinkedIn Recruiter internal profile reference (not a public slug)"
+        return ""
+
+    return f"Reference URL: {normalized}"
+
 
 def normalize_url(raw_url: str) -> Optional[str]:
     """Validate and normalize a URL string. Returns None if invalid or unsupported scheme."""

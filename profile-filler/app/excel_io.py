@@ -1,25 +1,49 @@
-"""Excel (.xlsx) reading, column auto-detection, and atomic styled output writing."""
+"""Excel (.xlsx) reading, auto-detection of input/context/target columns, and atomic styled writing."""
 
 from __future__ import annotations
 
 import os
 import re
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from app.models import RowResult, RowStatus, SheetInspection
+from app.models import (
+    APPEND_TARGET,
+    EnrichmentMode,
+    RowResult,
+    RowStatus,
+    SKIP_TARGET,
+    SheetInspection,
+    TargetColumnMapping,
+)
 
 OUTPUT_COLUMNS: Tuple[str, ...] = (
     "Extracted Name",
     "Extracted Title",
     "Extracted Company",
     "Extracted Location",
+    "Source URL",
+    "Confidence",
+    "Extraction Status",
+    "Extraction Notes",
+)
+
+FIELD_DEFAULT_HEADERS: Dict[str, str] = {
+    "name": "Extracted Name",
+    "title": "Extracted Title",
+    "company": "Extracted Company",
+    "location": "Extracted Location",
+}
+
+METADATA_OUTPUT_COLUMNS: Tuple[str, ...] = (
+    "Source URL",
     "Confidence",
     "Extraction Status",
     "Extraction Notes",
@@ -55,9 +79,45 @@ _URL_HEADER_EXACT = {
     "webpage",
     "linkedin",
     "linkedin url",
+    "jobadder linkedin",
     "source url",
     "page url",
 }
+
+_CONTEXT_KEYWORDS = (
+    "location",
+    "city",
+    "state",
+    "country",
+    "region",
+    "title",
+    "role",
+    "position",
+    "employer",
+    "company",
+    "organization",
+    "org",
+    "firm",
+    "industry",
+    "sector",
+    "evidence",
+    "department",
+    "bio",
+    "summary",
+    "skills",
+    "category",
+    "notes",
+    "jobadder",
+)
+
+_TARGET_HINTS = {
+    "location": ("location", "city", "region", "country", "geo"),
+    "title": ("title", "role", "position", "designation"),
+    "company": ("employer", "company", "organization", "org", "firm"),
+    "name": ("name", "person", "candidate"),
+}
+
+_DESTINATION_BOOST_WORDS = ("found", "extracted", "new", "updated", "current", "verified", "enriched")
 
 _URL_VALUE_RE = re.compile(r"^https?://\S+", re.IGNORECASE)
 
@@ -67,6 +127,7 @@ class InputRow:
     row_index: int  # 1-based Excel worksheet row number (header is row 1)
     name: str
     url: str
+    context_hints: Dict[str, str] = field(default_factory=dict)
 
 
 def _normalize_header(value: object) -> str:
@@ -79,6 +140,17 @@ def _cell_to_str(value: object) -> str:
     if value is None:
         return ""
     return str(value).strip()
+
+
+def _is_linkedin_url(value: str) -> bool:
+    if not value:
+        return False
+    low = value.strip().lower()
+    if "linkedin.com" not in low:
+        return False
+    parsed = urlparse(low if "://" in low else f"https://{low}")
+    host = parsed.netloc.lower()
+    return host == "linkedin.com" or host.endswith(".linkedin.com")
 
 
 def detect_columns(
@@ -128,15 +200,71 @@ def detect_columns(
         for header, low in lower_map.items():
             if header == detected_url:
                 continue
-            if "name" in low or "person" in low or "contact" in low:
+            if any(tok in low for tok in ("name", "person", "contact", "candidate")):
                 detected_name = header
                 break
 
     return detected_name, detected_url
 
 
+def detect_target_and_context_columns(
+    headers: List[str],
+    nonempty_counts: Dict[str, int],
+    row_count: int,
+    detected_name: Optional[str],
+    detected_url: Optional[str],
+) -> Tuple[Dict[str, Optional[str]], List[str], List[str]]:
+    """Auto-detect empty destination columns and populated context hint columns."""
+    empty_cols = [
+        h for h in headers if row_count > 0 and nonempty_counts.get(h, 0) == 0
+    ]
+
+    detected_targets: Dict[str, Optional[str]] = {
+        "name": None,
+        "title": None,
+        "company": None,
+        "location": None,
+    }
+    claimed: set[str] = set()
+    if detected_name:
+        claimed.add(detected_name)
+    if detected_url:
+        claimed.add(detected_url)
+
+    # Match empty columns against target field semantics (preferring 'found'/'extracted' headers)
+    for field_key in ("location", "title", "company", "name"):
+        keywords = _TARGET_HINTS[field_key]
+        best_header: Optional[str] = None
+        best_score = 0
+        for h in empty_cols:
+            if h in claimed:
+                continue
+            low = h.lower()
+            if any(kw in low for kw in keywords):
+                score = 2 if any(b in low for b in _DESTINATION_BOOST_WORDS) else 1
+                if score > best_score:
+                    best_score = score
+                    best_header = h
+        if best_header is not None:
+            detected_targets[field_key] = best_header
+            claimed.add(best_header)
+
+    # Remaining populated columns matching context keywords become default context hints
+    context_cols: List[str] = []
+    for h in headers:
+        if h in claimed:
+            continue
+        if nonempty_counts.get(h, 0) == 0:
+            continue
+        low = h.lower()
+        if any(kw in low for kw in _CONTEXT_KEYWORDS):
+            context_cols.append(h)
+
+    return detected_targets, context_cols, empty_cols
+
+
 def inspect_workbook(path: Path, preview_limit: int = 5) -> Tuple[List[SheetInspection], str]:
-    """Inspect all sheets of an .xlsx workbook and auto-detect Name/URL columns."""
+    """Inspect all sheets of an .xlsx workbook and auto-detect input, context, and target columns."""
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
         inspections: List[SheetInspection] = []
@@ -150,9 +278,6 @@ def inspect_workbook(path: Path, preview_limit: int = 5) -> Tuple[List[SheetInsp
                         sheet_name=sheet_name,
                         headers=[],
                         row_count=0,
-                        detected_name_column=None,
-                        detected_url_column=None,
-                        preview_rows=[],
                     )
                 )
                 continue
@@ -169,13 +294,23 @@ def inspect_workbook(path: Path, preview_limit: int = 5) -> Tuple[List[SheetInsp
                     headers.append(base)
 
             data_row_count = 0
+            nonempty_counts: Dict[str, int] = {h: 0 for h in headers}
             sample_for_detection: List[Dict[str, str]] = []
             preview_rows: List[Dict[str, str]] = []
+            url_values_per_col: Dict[int, List[str]] = {i: [] for i in range(len(headers))}
 
             for raw_row in rows_iter:
                 if not any(cell is not None and str(cell).strip() != "" for cell in raw_row):
                     continue
                 data_row_count += 1
+
+                for i, h in enumerate(headers):
+                    val = raw_row[i] if i < len(raw_row) else None
+                    if val is not None and str(val).strip() != "":
+                        nonempty_counts[h] += 1
+                        if len(url_values_per_col[i]) < 200:
+                            url_values_per_col[i].append(str(val).strip())
+
                 if len(sample_for_detection) < 25:
                     row_dict = {
                         headers[i]: _cell_to_str(raw_row[i] if i < len(raw_row) else None)
@@ -186,6 +321,26 @@ def inspect_workbook(path: Path, preview_limit: int = 5) -> Tuple[List[SheetInsp
                         preview_rows.append(row_dict)
 
             detected_name, detected_url = detect_columns(headers, sample_for_detection)
+            detected_targets, detected_context, empty_cols = detect_target_and_context_columns(
+                headers=headers,
+                nonempty_counts=nonempty_counts,
+                row_count=data_row_count,
+                detected_name=detected_name,
+                detected_url=detected_url,
+            )
+
+            linkedin_ratio = 0.0
+            if detected_url and detected_url in headers:
+                u_idx = headers.index(detected_url)
+                u_vals = url_values_per_col[u_idx]
+                if u_vals:
+                    li_hits = sum(1 for v in u_vals if _is_linkedin_url(v))
+                    linkedin_ratio = round(li_hits / len(u_vals), 3)
+
+            recommended_mode: EnrichmentMode = (
+                "web_search" if linkedin_ratio >= 0.8 else "auto"
+            )
+
             inspections.append(
                 SheetInspection(
                     sheet_name=sheet_name,
@@ -193,6 +348,11 @@ def inspect_workbook(path: Path, preview_limit: int = 5) -> Tuple[List[SheetInsp
                     row_count=data_row_count,
                     detected_name_column=detected_name,
                     detected_url_column=detected_url,
+                    detected_context_columns=detected_context,
+                    detected_target_columns=detected_targets,
+                    empty_columns=empty_cols,
+                    linkedin_url_ratio=linkedin_ratio,
+                    recommended_enrichment_mode=recommended_mode,
                     preview_rows=preview_rows,
                 )
             )
@@ -200,10 +360,9 @@ def inspect_workbook(path: Path, preview_limit: int = 5) -> Tuple[List[SheetInsp
         if not inspections:
             raise ValueError("Workbook contains no worksheets.")
 
-        # Prefer first non-empty sheet with a detected URL column, else first non-empty sheet.
         default_sheet = inspections[0].sheet_name
         for insp in inspections:
-            if insp.row_count > 0 and insp.detected_url_column:
+            if insp.row_count > 0 and (insp.detected_url_column or insp.detected_name_column):
                 default_sheet = insp.sheet_name
                 break
         else:
@@ -220,10 +379,11 @@ def inspect_workbook(path: Path, preview_limit: int = 5) -> Tuple[List[SheetInsp
 def read_input_rows(
     path: Path,
     sheet_name: str,
-    url_column: str,
+    url_column: Optional[str] = None,
     name_column: Optional[str] = None,
+    context_columns: Sequence[str] = (),
 ) -> Tuple[List[str], List[InputRow]]:
-    """Read non-empty data rows with exact 1-based Excel worksheet row indices."""
+    """Read non-empty data rows with exact 1-based Excel worksheet row indices and context hints."""
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
         if sheet_name not in wb.sheetnames:
@@ -245,9 +405,13 @@ def read_input_rows(
                 seen[base] = 1
                 headers.append(base)
 
-        if url_column not in headers:
-            raise ValueError(f"URL column '{url_column}' not found in worksheet '{sheet_name}'.")
-        url_idx = headers.index(url_column)
+        url_idx: Optional[int] = None
+        if url_column:
+            if url_column not in headers:
+                raise ValueError(
+                    f"URL column '{url_column}' not found in worksheet '{sheet_name}'."
+                )
+            url_idx = headers.index(url_column)
 
         name_idx: Optional[int] = None
         if name_column:
@@ -257,17 +421,39 @@ def read_input_rows(
                 )
             name_idx = headers.index(name_column)
 
+        ctx_indices: List[Tuple[str, int]] = []
+        for col in context_columns:
+            if col in headers:
+                ctx_indices.append((col, headers.index(col)))
+
         input_rows: List[InputRow] = []
         for excel_row_num, raw_row in enumerate(rows_iter, start=2):
             if not any(cell is not None and str(cell).strip() != "" for cell in raw_row):
                 continue
-            url_val = _cell_to_str(raw_row[url_idx] if url_idx < len(raw_row) else None)
+            url_val = (
+                _cell_to_str(raw_row[url_idx] if url_idx < len(raw_row) else None)
+                if url_idx is not None
+                else ""
+            )
             name_val = (
                 _cell_to_str(raw_row[name_idx] if name_idx < len(raw_row) else None)
                 if name_idx is not None
                 else ""
             )
-            input_rows.append(InputRow(row_index=excel_row_num, name=name_val, url=url_val))
+            hints: Dict[str, str] = {}
+            for col_name, c_idx in ctx_indices:
+                c_val = _cell_to_str(raw_row[c_idx] if c_idx < len(raw_row) else None)
+                if c_val:
+                    hints[col_name] = c_val
+
+            input_rows.append(
+                InputRow(
+                    row_index=excel_row_num,
+                    name=name_val,
+                    url=url_val,
+                    context_hints=hints,
+                )
+            )
 
         return headers, input_rows
     finally:
@@ -291,54 +477,88 @@ def write_results_workbook(
     output_path: Path,
     sheet_name: str,
     results: List[RowResult],
+    target_columns: Optional[TargetColumnMapping] = None,
 ) -> Path:
     """Write extracted results into a copy of the original workbook atomically.
 
-    All original sheets and columns are preserved. Output columns are appended
-    (or updated in place if they already exist) on the target worksheet.
+    All original sheets and columns are preserved. Mapped fields can write directly
+    into existing worksheet columns (e.g. 'Location found') or append/update the
+    standard 'Extracted ...' columns, plus provenance/status columns.
     """
+    mapping = target_columns or TargetColumnMapping()
     wb = openpyxl.load_workbook(source_path)
     try:
         if sheet_name not in wb.sheetnames:
             raise ValueError(f"Worksheet '{sheet_name}' not found in source workbook.")
         ws = wb[sheet_name]
 
-        # Map existing header names to 1-based column indices.
         existing_headers: Dict[str, int] = {}
         max_col = ws.max_column or 0
         for col_idx in range(1, max_col + 1):
             label = _normalize_header(ws.cell(row=1, column=col_idx).value)
-            if label:
+            if label and label not in existing_headers:
                 existing_headers[label] = col_idx
 
-        output_col_map: Dict[str, int] = {}
         next_col = max_col + 1
-        for col_name in OUTPUT_COLUMNS:
-            if col_name in existing_headers:
-                col_idx = existing_headers[col_name]
+        appended_cols: Dict[str, int] = {}
+
+        def _resolve_col(header_name: str) -> int:
+            nonlocal next_col
+            if header_name in existing_headers:
+                return existing_headers[header_name]
+            col_idx = next_col
+            next_col += 1
+            cell = ws.cell(row=1, column=col_idx, value=header_name)
+            cell.fill = _HEADER_FILL
+            cell.font = _HEADER_FONT
+            cell.alignment = Alignment(vertical="center", horizontal="left")
+            existing_headers[header_name] = col_idx
+            appended_cols[header_name] = col_idx
+            return col_idx
+
+        field_col_indices: Dict[str, Optional[int]] = {}
+        for field_key in ("name", "title", "company", "location"):
+            target = getattr(mapping, field_key)
+            if target == SKIP_TARGET:
+                field_col_indices[field_key] = None
+            elif target == APPEND_TARGET:
+                field_col_indices[field_key] = _resolve_col(FIELD_DEFAULT_HEADERS[field_key])
             else:
-                col_idx = next_col
-                next_col += 1
-                cell = ws.cell(row=1, column=col_idx, value=col_name)
-                cell.fill = _HEADER_FILL
-                cell.font = _HEADER_FONT
-                cell.alignment = Alignment(vertical="center", horizontal="left")
-            output_col_map[col_name] = col_idx
+                field_col_indices[field_key] = _resolve_col(target)
+
+        meta_col_indices: Dict[str, int] = {
+            col_name: _resolve_col(col_name) for col_name in METADATA_OUTPUT_COLUMNS
+        }
 
         for row_res in results:
             r = row_res.row_index
-            values = {
-                "Extracted Name": row_res.extracted_name or "",
-                "Extracted Title": row_res.extracted_title or "",
-                "Extracted Company": row_res.extracted_company or "",
-                "Extracted Location": row_res.extracted_location or "",
+            field_vals = {
+                "name": row_res.extracted_name or "",
+                "title": row_res.extracted_title or "",
+                "company": row_res.extracted_company or "",
+                "location": row_res.extracted_location or "",
+            }
+            for field_key, col_idx in field_col_indices.items():
+                if col_idx is None:
+                    continue
+                val = field_vals[field_key]
+                # Only overwrite pending rows with blank if we didn't already have data
+                if row_res.status == RowStatus.PENDING and not val:
+                    continue
+                cell = ws.cell(row=r, column=col_idx, value=val)
+                cell.alignment = Alignment(vertical="top")
+
+            meta_vals = {
+                "Source URL": row_res.source_url or "",
                 "Confidence": row_res.confidence or "",
                 "Extraction Status": row_res.status.value,
                 "Extraction Notes": row_res.notes or "",
             }
-            for col_name, val in values.items():
-                cell = ws.cell(row=r, column=output_col_map[col_name], value=val)
-                cell.alignment = Alignment(vertical="top", wrap_text=(col_name == "Extraction Notes"))
+            for col_name, val in meta_vals.items():
+                cell = ws.cell(row=r, column=meta_col_indices[col_name], value=val)
+                cell.alignment = Alignment(
+                    vertical="top", wrap_text=(col_name == "Extraction Notes")
+                )
                 if col_name == "Extraction Status":
                     fill = _STATUS_FILLS.get(row_res.status)
                     if fill:
@@ -346,19 +566,19 @@ def write_results_workbook(
 
         ws.freeze_panes = "A2"
 
-        # Apply sensible column widths for output columns.
         widths = {
             "Extracted Name": 24,
             "Extracted Title": 30,
             "Extracted Company": 26,
             "Extracted Location": 24,
+            "Source URL": 36,
             "Confidence": 13,
             "Extraction Status": 18,
             "Extraction Notes": 44,
         }
-        for col_name, width in widths.items():
-            col_letter = get_column_letter(output_col_map[col_name])
-            ws.column_dimensions[col_letter].width = width
+        for col_name, col_idx in appended_cols.items():
+            width = widths.get(col_name, 24)
+            ws.column_dimensions[get_column_letter(col_idx)].width = width
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(

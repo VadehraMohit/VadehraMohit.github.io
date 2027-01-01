@@ -24,6 +24,15 @@ from app.fetcher import (
     is_likely_login_walled_url,
     normalize_url,
 )
+from app.identity import (
+    apply_identity_guards,
+    changed_vs_jobadder,
+    merge_pass_results,
+    needs_pass2,
+    verification_status,
+)
+from app.models import ExtractedProfile
+from app.url_hygiene import normalize_profile_url, summarize_url_hygiene
 from app.models import (
     EnrichmentMode,
     FetchOutcome,
@@ -68,7 +77,7 @@ def _default_provider_factory(
     )
 
 
-def compute_stats(rows: List[RowResult]) -> JobStats:
+def compute_stats(rows: List[RowResult], batch_size: int = 50) -> JobStats:
     total = len(rows)
     succeeded = sum(1 for r in rows if r.status == RowStatus.SUCCESS)
     blocked = sum(1 for r in rows if r.status == RowStatus.BLOCKED)
@@ -76,6 +85,16 @@ def compute_stats(rows: List[RowResult]) -> JobStats:
     errors = sum(1 for r in rows if r.status == RowStatus.ERROR)
     completed = succeeded + blocked + skipped + errors
     pending = total - completed
+    verified = sum(1 for r in rows if r.verification_status == "Verified")
+    partial = sum(1 for r in rows if r.verification_status == "Partial")
+    unverified = sum(1 for r in rows if r.verification_status == "Unverified")
+    pass1_resolved = sum(1 for r in rows if r.pass_resolved == "Pass 1")
+    pass2_resolved = sum(1 for r in rows if r.pass_resolved == "Pass 2")
+    unresolved = sum(1 for r in rows if r.pass_resolved == "Unresolved")
+    data_conflicts = sum(1 for r in rows if r.data_conflict)
+    size = max(1, batch_size)
+    total_batches = (total + size - 1) // size if total else 0
+    current_batch = min(total_batches, (completed // size) + (1 if pending else 0)) if total else 0
     return JobStats(
         total=total,
         completed=completed,
@@ -84,6 +103,15 @@ def compute_stats(rows: List[RowResult]) -> JobStats:
         skipped=skipped,
         errors=errors,
         pending=pending,
+        verified=verified,
+        partial=partial,
+        unverified=unverified,
+        pass1_resolved=pass1_resolved,
+        pass2_resolved=pass2_resolved,
+        unresolved=unresolved,
+        data_conflicts=data_conflicts,
+        current_batch=current_batch,
+        total_batches=total_batches,
     )
 
 
@@ -112,6 +140,7 @@ class JobRecord:
     job_dir: Path
     source_path: Path
     checkpoint_path: Path
+    jsonl_path: Path
     output_path: Path
     snapshot: JobSnapshot
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -159,7 +188,9 @@ class JobManager:
                 r.status = RowStatus.PENDING
         if snapshot.status == JobStatus.RUNNING:
             snapshot.status = JobStatus.CANCELLED
-        snapshot.stats = compute_stats(snapshot.rows)
+        snapshot.stats = compute_stats(
+            snapshot.rows, batch_size=snapshot.settings.batch_size
+        )
         output_path = job_dir / "output.xlsx"
         snapshot.has_output = output_path.exists()
         snapshot.can_resume = snapshot.stats.pending > 0 and snapshot.status != JobStatus.RUNNING
@@ -170,6 +201,7 @@ class JobManager:
             job_dir=job_dir,
             source_path=src_path,
             checkpoint_path=ckpt_path,
+            jsonl_path=job_dir / "checkpoint.jsonl",
             output_path=output_path,
             snapshot=snapshot,
         )
@@ -210,6 +242,7 @@ class JobManager:
             enrichment_mode=default_insp.recommended_enrichment_mode,
             status=JobStatus.UPLOADED,
             stats=JobStats(total=default_insp.row_count, pending=default_insp.row_count),
+            url_hygiene=dict(default_insp.url_hygiene or {}),
         )
         record = JobRecord(
             job_id=job_id,
@@ -217,6 +250,7 @@ class JobManager:
             job_dir=job_dir,
             source_path=source_path,
             checkpoint_path=job_dir / "checkpoint.json",
+            jsonl_path=job_dir / "checkpoint.jsonl",
             output_path=job_dir / "output.xlsx",
             snapshot=snapshot,
         )
@@ -249,7 +283,9 @@ class JobManager:
 
     def _save_checkpoint(self, record: JobRecord, *, flush_excel: bool = True) -> None:
         """Persist secret-free JSON checkpoint every row and flush Excel in batches or at end."""
-        record.snapshot.stats = compute_stats(record.snapshot.rows)
+        record.snapshot.stats = compute_stats(
+            record.snapshot.rows, batch_size=record.snapshot.settings.batch_size
+        )
         record.snapshot.can_resume = (
             record.snapshot.stats.pending > 0
             and record.snapshot.status != JobStatus.RUNNING
@@ -269,6 +305,11 @@ class JobManager:
             record.excel_flush_count += 1
         record.snapshot.has_output = record.output_path.exists()
 
+    def _append_jsonl(self, record: JobRecord, row: RowResult) -> None:
+        record.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        with record.jsonl_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row.model_dump(mode="json"), ensure_ascii=False) + "\n")
+
     async def start_job(self, job_id: str, req: StartJobRequest) -> JobSnapshot:
         """Validate workbook columns and launch background atomic row processing."""
         record = self.get_job(job_id)
@@ -286,16 +327,23 @@ class JobManager:
             context_columns=req.context_columns,
         )
 
-        rows = [
-            RowResult(
-                row_index=item.row_index,
-                input_name=item.name,
-                input_url=item.url,
-                context_hints=item.context_hints,
-                status=RowStatus.PENDING,
+        rows = []
+        for item in input_rows:
+            hygiene = normalize_profile_url(item.url)
+            rows.append(
+                RowResult(
+                    row_index=item.row_index,
+                    input_name=item.name,
+                    input_url=item.url,
+                    context_hints=item.context_hints,
+                    status=RowStatus.PENDING,
+                    normalized_url=hygiene.normalized or item.url,
+                    url_type=hygiene.url_type,
+                )
             )
-            for item in input_rows
-        ]
+        record.snapshot.url_hygiene = summarize_url_hygiene(
+            [item.url for item in input_rows]
+        ).as_dict()
 
         settings = JobRunSettings(
             delay_min_sec=req.delay_min_sec,
@@ -306,6 +354,8 @@ class JobManager:
             max_retries=req.max_retries,
             max_rows=req.max_rows,
             excel_flush_interval=req.excel_flush_interval,
+            enable_two_pass=req.enable_two_pass,
+            batch_size=req.batch_size,
         )
 
         record.cancel_event = asyncio.Event()
@@ -325,7 +375,7 @@ class JobManager:
         record.snapshot.error_message = None
         record.snapshot.can_resume = False
         record.snapshot.rows = rows
-        record.snapshot.stats = compute_stats(rows)
+        record.snapshot.stats = compute_stats(rows, batch_size=settings.batch_size)
 
         raw_api_key = req.api_key.get_secret_value().strip()
         record.task = asyncio.create_task(
@@ -378,6 +428,10 @@ class JobManager:
             s.max_retries = req.max_retries
         if req.excel_flush_interval is not None:
             s.excel_flush_interval = req.excel_flush_interval
+        if req.enable_two_pass is not None:
+            s.enable_two_pass = req.enable_two_pass
+        if req.batch_size is not None:
+            s.batch_size = req.batch_size
 
         # Default on resume is 0 (process all remaining pending rows) unless caller passes a new pilot limit.
         batch_limit = req.max_rows if req.max_rows is not None else 0
@@ -388,7 +442,9 @@ class JobManager:
         record.snapshot.finished_at = None
         record.snapshot.error_message = None
         record.snapshot.can_resume = False
-        record.snapshot.stats = compute_stats(record.snapshot.rows)
+        record.snapshot.stats = compute_stats(
+            record.snapshot.rows, batch_size=record.snapshot.settings.batch_size
+        )
 
         raw_api_key = req.api_key.get_secret_value().strip()
         record.task = asyncio.create_task(
@@ -397,12 +453,76 @@ class JobManager:
         )
         return record.snapshot
 
+    def _apply_profile_to_row(
+        self,
+        row: RowResult,
+        profile: ExtractedProfile,
+        *,
+        enrichment_method: str,
+        pass_resolved: str,
+        route_note: str = "",
+    ) -> None:
+        row.extracted_name = profile.name or (row.input_name or None)
+        row.extracted_title = profile.title
+        row.extracted_company = profile.company
+        row.extracted_location = profile.location
+        row.source_url = profile.source_url
+        row.public_linkedin_url = profile.public_linkedin_url
+        row.confidence = profile.confidence
+        row.identity_overlap = profile.identity_overlap
+        row.data_conflict = bool(profile.data_conflict)
+        row.enrichment_method = enrichment_method
+        prefix = f"[{route_note}] " if route_note else ""
+        row.notes = f"{prefix}{profile.notes}".strip()
+        row.verification_status = verification_status(
+            row.extracted_title, row.extracted_company, row.extracted_location
+        )
+        row.changed_vs_jobadder = changed_vs_jobadder(
+            title=row.extracted_title,
+            company=row.extracted_company,
+            location=row.extracted_location,
+            hints=row.context_hints,
+        )
+        if row.verification_status == "Unverified":
+            row.pass_resolved = "Unresolved"
+        else:
+            row.pass_resolved = pass_resolved
+        row.status = RowStatus.SUCCESS
+
+    async def _search_once(
+        self,
+        row: RowResult,
+        provider: AIProvider,
+        *,
+        search_pass: str,
+        pass1_notes: str = "",
+        missing_fields: Optional[List[str]] = None,
+    ) -> ExtractedProfile:
+        lookup_url = row.normalized_url or row.input_url
+        slug_hint = extract_url_slug_hint(lookup_url or row.input_url)
+        extracted = await provider.search_and_extract_profile(
+            input_name=row.input_name,
+            url=lookup_url,
+            context_hints=row.context_hints,
+            slug_hint=slug_hint,
+            search_pass=search_pass,
+            pass1_notes=pass1_notes,
+            missing_fields=missing_fields,
+        )
+        return apply_identity_guards(
+            extracted,
+            input_name=row.input_name,
+            input_url=lookup_url or row.input_url,
+            context_hints=row.context_hints,
+        )
+
     async def _enrich_via_web_search(
         self,
         row: RowResult,
         provider: AIProvider,
         *,
         route_note: str = "",
+        enable_two_pass: bool = True,
     ) -> None:
         if not row.input_name.strip() and not row.input_url.strip() and not row.context_hints:
             row.status = RowStatus.SKIPPED
@@ -410,23 +530,55 @@ class JobManager:
             row.notes = "Missing name, URL, and context hints"
             return
 
-        slug_hint = extract_url_slug_hint(row.input_url)
-        extracted = await provider.search_and_extract_profile(
-            input_name=row.input_name,
-            url=row.input_url,
-            context_hints=row.context_hints,
-            slug_hint=slug_hint,
+        hygiene = normalize_profile_url(row.input_url)
+        row.normalized_url = hygiene.normalized or row.input_url
+        row.url_type = hygiene.url_type
+        row.current_pass = "Pass 1"
+        pass1 = await self._search_once(row, provider, search_pass="pass1")
+        resolved_pass = "Pass 1"
+        final_profile = pass1
+
+        if enable_two_pass and needs_pass2(pass1):
+            row.current_pass = "Pass 2"
+            missing = [
+                label
+                for label, value in (
+                    ("title", pass1.title),
+                    ("company", pass1.company),
+                    ("location", pass1.location),
+                )
+                if not value
+            ]
+            pass2 = await self._search_once(
+                row,
+                provider,
+                search_pass="pass2",
+                pass1_notes=pass1.notes,
+                missing_fields=missing,
+            )
+            final_profile = merge_pass_results(pass1, pass2)
+            # Re-apply guards on the merged profile so aggregator/conflict caps still hold.
+            final_profile = apply_identity_guards(
+                final_profile,
+                input_name=row.input_name,
+                input_url=row.normalized_url or row.input_url,
+                context_hints=row.context_hints,
+            )
+            if verification_status(
+                final_profile.title, final_profile.company, final_profile.location
+            ) != "Unverified":
+                resolved_pass = "Pass 2"
+            else:
+                resolved_pass = "Unresolved"
+
+        self._apply_profile_to_row(
+            row,
+            final_profile,
+            enrichment_method="web_search",
+            pass_resolved=resolved_pass,
+            route_note=route_note,
         )
-        row.extracted_name = extracted.name or (row.input_name or None)
-        row.extracted_title = extracted.title
-        row.extracted_company = extracted.company
-        row.extracted_location = extracted.location
-        row.source_url = extracted.source_url
-        row.confidence = extracted.confidence
-        row.enrichment_method = "web_search"
-        prefix = f"[{route_note}] " if route_note else ""
-        row.notes = f"{prefix}{extracted.notes}".strip()
-        row.status = RowStatus.SUCCESS
+        row.current_pass = None
 
     async def _process_single_row(
         self,
@@ -434,9 +586,12 @@ class JobManager:
         mode: EnrichmentMode,
         fetcher: PoliteFetcher,
         provider: AIProvider,
+        enable_two_pass: bool = True,
     ) -> None:
         if mode == "web_search":
-            await self._enrich_via_web_search(row, provider)
+            await self._enrich_via_web_search(
+                row, provider, enable_two_pass=enable_two_pass
+            )
             return
 
         if mode == "auto":
@@ -448,6 +603,7 @@ class JobManager:
                         row,
                         provider,
                         route_note=f"Web search fallback ({wall_reason})",
+                        enable_two_pass=enable_two_pass,
                     )
                     return
                 row.status = RowStatus.BLOCKED
@@ -458,7 +614,10 @@ class JobManager:
             # If URL is missing/invalid in auto mode but a Name hint exists, enrich via public web search.
             if not normalize_url(row.input_url) and row.input_name.strip():
                 await self._enrich_via_web_search(
-                    row, provider, route_note="Web search (no public URL)"
+                    row,
+                    provider,
+                    route_note="Web search (no public URL)",
+                    enable_two_pass=enable_two_pass,
                 )
                 return
 
@@ -479,6 +638,7 @@ class JobManager:
                     row,
                     provider,
                     route_note=f"Web search fallback after block ({fetch_res.reason})",
+                    enable_two_pass=enable_two_pass,
                 )
                 return
             row.status = RowStatus.BLOCKED
@@ -499,16 +659,28 @@ class JobManager:
             page_text=fetch_res.extracted_text,
             context_hints=row.context_hints,
         )
-        row.extracted_name = extracted.name or (row.input_name or None)
-        row.extracted_title = extracted.title
-        row.extracted_company = extracted.company
-        row.extracted_location = extracted.location
-        row.source_url = extracted.source_url or final_url
-        row.confidence = extracted.confidence
-        row.enrichment_method = fetch_res.fetch_method
+        extracted.source_url = extracted.source_url or final_url
+        guarded = apply_identity_guards(
+            extracted,
+            input_name=row.input_name,
+            input_url=final_url,
+            context_hints=row.context_hints,
+        )
         extra_note = f" ({fetch_res.reason})" if fetch_res.reason else ""
-        row.notes = f"{extracted.notes}{extra_note}".strip()
-        row.status = RowStatus.SUCCESS
+        if extra_note:
+            guarded.notes = f"{guarded.notes}{extra_note}".strip()
+        resolved = (
+            "Pass 1"
+            if verification_status(guarded.title, guarded.company, guarded.location)
+            != "Unverified"
+            else "Unresolved"
+        )
+        self._apply_profile_to_row(
+            row,
+            guarded,
+            enrichment_method=fetch_res.fetch_method,
+            pass_resolved=resolved,
+        )
 
     async def _run_batch(
         self,
@@ -531,7 +703,7 @@ class JobManager:
                 record.snapshot.provider or "openai",
                 raw_api_key,
                 record.snapshot.model or "gpt-4o-mini",
-                min(45.0, settings.row_timeout_sec),
+                min(90.0 if settings.enable_two_pass else 45.0, settings.row_timeout_sec),
             )
 
             # Save initial JSON checkpoint (flush Excel immediately only if output doesn't exist yet)
@@ -566,20 +738,36 @@ class JobManager:
                     "row_update",
                     {
                         "row": row.model_dump(mode="json"),
-                        "stats": compute_stats(record.snapshot.rows).model_dump(mode="json"),
+                        "stats": compute_stats(
+                            record.snapshot.rows,
+                            batch_size=settings.batch_size,
+                        ).model_dump(mode="json"),
                     },
                 )
 
                 started = time.monotonic()
+                row_timeout = settings.row_timeout_sec
+                if settings.enable_two_pass:
+                    row_timeout = min(180.0, max(row_timeout, row_timeout * 2))
+                row.batch_number = (
+                    ((processed_this_run) // max(1, settings.batch_size)) + 1
+                )
+                record.snapshot.current_batch = row.batch_number or 1
                 row_task = asyncio.create_task(
-                    self._process_single_row(row, mode, fetcher, provider)
+                    self._process_single_row(
+                        row,
+                        mode,
+                        fetcher,
+                        provider,
+                        enable_two_pass=settings.enable_two_pass,
+                    )
                 )
                 cancel_waiter = asyncio.create_task(record.cancel_event.wait())
 
                 try:
                     done, _ = await asyncio.wait(
                         {row_task, cancel_waiter},
-                        timeout=settings.row_timeout_sec,
+                        timeout=row_timeout,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
 
@@ -601,7 +789,7 @@ class JobManager:
                         except asyncio.CancelledError:
                             pass
                         row.status = RowStatus.ERROR
-                        row.notes = f"Row timed out after {settings.row_timeout_sec:.0f}s"
+                        row.notes = f"Row timed out after {row_timeout:.0f}s"
                     else:
                         await row_task
                 except ProviderError as exc:
@@ -616,6 +804,8 @@ class JobManager:
                     safe_msg = sanitize_secret(f"{type(exc).__name__}: {exc}", raw_api_key)
                     row.notes = safe_msg[:240]
                 finally:
+                    if row.status != RowStatus.SUCCESS and not row.pass_resolved:
+                        row.current_pass = None
                     cancel_waiter.cancel()
                     try:
                         await cancel_waiter
@@ -626,12 +816,16 @@ class JobManager:
 
                 processed_this_run += 1
                 pending_excel_dirty = True
-                should_flush_excel = (processed_this_run % flush_interval) == 0
+                batch_size = max(1, settings.batch_size)
+                should_flush_excel = (processed_this_run % flush_interval) == 0 or (
+                    processed_this_run % batch_size == 0
+                )
 
-                # Always checkpoint JSON atomically per row; batch Excel workbook writes for speed.
+                # Always checkpoint JSON atomically per row; append JSONL; batch Excel writes.
                 await asyncio.to_thread(
                     self._save_checkpoint, record, flush_excel=should_flush_excel
                 )
+                await asyncio.to_thread(self._append_jsonl, record, row)
                 if should_flush_excel:
                     pending_excel_dirty = False
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Profile Filler v2 — Local Data Extraction &amp; Web-Search Enrichment</title>
+  <title>Profile Filler — Local Two-Pass Web-Search Enrichment</title>
   <link
     rel="icon"
     type="image/svg+xml"
@@ -23,8 +23,8 @@
           </svg>
         </div>
         <div>
-          <h1>Profile Filler <span class="version-pill">v2</span></h1>
-          <p class="subtitle">Local Excel enrichment via polite fetching &amp; native AI web search</p>
+          <h1>Profile Filler <span class="version-pill">v3</span></h1>
+          <p class="subtitle">Local two-pass public web-search enrichment for Excel workbooks</p>
         </div>
       </div>
 
@@ -36,13 +36,13 @@
           </svg>
           100% Local · Key in RAM Only
         </span>
-        <a class="btn btn-ghost" href="/api/sample" download="sample_profiles.xlsx">
+        <a class="btn btn-ghost" href="/api/sample/candidates" download="sample_candidates.xlsx">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
             <polyline points="7 10 12 15 17 10"></polyline>
             <line x1="12" y1="15" x2="12" y2="3"></line>
           </svg>
-          Sample .xlsx
+          Candidate sample
         </a>
       </div>
     </header>
@@ -58,6 +58,7 @@
               <h2>Upload Excel &amp; Map Columns</h2>
             </div>
             <button type="button" id="loadSampleBtn" class="btn-link">Use sample file</button>
+            <button type="button" id="loadCandidatesSampleBtn" class="btn-link">Use candidate sample</button>
           </div>
 
           <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload .xlsx file">
@@ -84,6 +85,7 @@
           </div>
 
           <div id="linkedinNotice" class="notice-banner hidden"></div>
+          <div id="urlHygienePanel" class="hygiene-panel hidden"></div>
 
           <div id="columnMapping" class="mapping-grid hidden">
             <label class="field span-2">
@@ -216,6 +218,23 @@
               </div>
               <div class="form-row two-col">
                 <label class="field">
+                  <span>Batch Size <em class="optional">(50–100)</em></span>
+                  <input type="number" id="batchSizeInput" min="1" max="100" step="1" value="50" />
+                </label>
+                <label class="field">
+                  <span>Row Timeout (sec)</span>
+                  <input type="number" id="timeoutInputVisible" min="10" max="180" step="5" value="90" />
+                </label>
+              </div>
+              <label class="toggle-row">
+                <input type="checkbox" id="twoPassCheckbox" checked />
+                <div>
+                  <strong>Automatic Pass 2 fallback</strong>
+                  <span>If Pass 1 ends Partial, Unverified, or conflicted, run a second free public web search before leaving fields blank.</span>
+                </div>
+              </label>
+              <div class="form-row two-col">
+                <label class="field">
                   <span>Min Delay (sec)</span>
                   <input type="number" id="delayMinInput" min="0" max="60" step="0.5" value="2.0" />
                 </label>
@@ -225,9 +244,9 @@
                 </label>
               </div>
               <div class="form-row two-col">
-                <label class="field">
+                <label class="field hidden">
                   <span>Row Timeout (sec)</span>
-                  <input type="number" id="timeoutInput" min="10" max="180" step="5" value="45" />
+                  <input type="number" id="timeoutInput" min="10" max="180" step="5" value="90" />
                 </label>
                 <label class="field">
                   <span>429/503 Retries</span>
@@ -291,18 +310,26 @@
             <span id="jobStatusPill" class="status-pill status-idle">Ready</span>
           </div>
 
-          <div class="stats-grid">
+          <div class="stats-grid stats-grid-wide">
             <div class="stat-box">
               <span class="stat-label">Total Rows</span>
               <strong id="statTotal" class="stat-value">0</strong>
             </div>
             <div class="stat-box">
-              <span class="stat-label">Succeeded</span>
-              <strong id="statSucceeded" class="stat-value text-success">0</strong>
+              <span class="stat-label">Verified</span>
+              <strong id="statVerified" class="stat-value text-success">0</strong>
             </div>
             <div class="stat-box">
-              <span class="stat-label">Blocked / Skipped</span>
-              <strong id="statBlocked" class="stat-value text-warn">0</strong>
+              <span class="stat-label">Partial</span>
+              <strong id="statPartial" class="stat-value text-warn">0</strong>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Pass 1 / Pass 2</span>
+              <strong id="statPasses" class="stat-value">0 / 0</strong>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Conflicts</span>
+              <strong id="statConflicts" class="stat-value text-danger">0</strong>
             </div>
             <div class="stat-box">
               <span class="stat-label">Errors</span>
@@ -329,7 +356,7 @@
               <button type="button" class="filter-pill" data-filter="error">Errors</button>
               <button type="button" class="filter-pill" data-filter="pending">Pending</button>
             </div>
-            <span id="checkpointNote" class="muted small">JSON checkpoint saves every row; Excel flushes every 10 rows &amp; on finish.</span>
+            <span id="checkpointNote" class="muted small">JSON + JSONL checkpoints save every row outside git; Excel flushes every 10 rows, each batch, and on finish.</span>
           </div>
 
           <div class="table-wrap">
@@ -338,12 +365,12 @@
                 <tr>
                   <th>Row</th>
                   <th>Input Name</th>
-                  <th>Extracted Name</th>
                   <th>Title</th>
                   <th>Company</th>
                   <th>Location</th>
-                  <th>Source</th>
                   <th>Status</th>
+                  <th>Pass</th>
+                  <th>Source</th>
                   <th>Notes</th>
                 </tr>
               </thead>

@@ -45,6 +45,9 @@ class OpenAIProvider(AIProvider):
         url: str = "",
         context_hints: Optional[Dict[str, str]] = None,
         slug_hint: str = "",
+        search_pass: str = "pass1",
+        pass1_notes: str = "",
+        missing_fields: Optional[List[str]] = None,
     ) -> ExtractedProfile:
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -59,6 +62,9 @@ class OpenAIProvider(AIProvider):
                 url=url,
                 context_hints=context_hints,
                 slug_hint=slug_hint,
+                search_pass=search_pass,
+                pass1_notes=pass1_notes,
+                missing_fields=missing_fields,
             ),
         }
 

@@ -73,11 +73,15 @@ class _MockProvider(AIProvider):
         url: str = "",
         context_hints: Optional[Dict[str, str]] = None,
         slug_hint: str = "",
+        search_pass: str = "pass1",
+        pass1_notes: str = "",
+        missing_fields: Optional[list] = None,
     ) -> ExtractedProfile:
+        company = (context_hints or {}).get("JobAdder employer") or "Pacific Wind Energy"
         return ExtractedProfile(
             name=input_name,
             title="VP Offshore Wind",
-            company="Pacific Wind Energy",
+            company=company,
             location="San Francisco, CA",
             source_url="https://pacificwind.example/leadership",
             confidence="high",
@@ -116,6 +120,26 @@ async def test_health_providers_and_ui_endpoints(tmp_path: Path) -> None:
         assert sample_payload["filename"] == "sample_profiles.xlsx"
         assert sample_payload["sheets"][0]["detected_name_column"] == "Full Name"
         assert sample_payload["sheets"][0]["detected_url_column"] == "Profile URL"
+
+        candidates = await client.get("/api/sample/candidates")
+        assert candidates.status_code == 200
+        assert len(candidates.content) > 1000
+
+        cand_up = await client.post("/api/upload/sample-candidates")
+        assert cand_up.status_code == 200
+        cand_payload = cand_up.json()
+        assert cand_payload["filename"] == "sample_candidates.xlsx"
+        sheet = cand_payload["sheets"][0]
+        assert sheet["detected_name_column"] == "Candidate"
+        assert sheet["detected_url_column"] == "JobAdder LinkedIn"
+        assert sheet["detected_target_columns"]["location"] == "Location found"
+        assert sheet["detected_target_columns"]["title"] == "Job title found"
+        assert sheet["detected_target_columns"]["company"] == "Employer found"
+        assert sheet["url_hygiene"]["total_rows"] == 4
+        assert sheet["url_hygiene"]["changed_count"] >= 2
+        assert sheet["url_hygiene"]["url_type_counts"]["public_in"] >= 1
+        assert sheet["url_hygiene"]["url_type_counts"]["enterprise_recruiter"] == 1
+        assert "v3" in root.text
 
 
 @pytest.mark.asyncio
@@ -334,7 +358,7 @@ async def test_pilot_batch_then_resume_endpoint_with_target_mapping(tmp_path: Pa
             ws = wb["US"]
             assert ws.cell(row=2, column=3).value == "San Francisco, CA"
             assert ws.cell(row=2, column=4).value == "VP Offshore Wind"
-            assert ws.cell(row=2, column=5).value == "Pacific Wind Energy"
+            assert ws.cell(row=2, column=5).value == "Old Wind Co"
             assert ws.cell(row=3, column=3).value == "San Francisco, CA"
         finally:
             wb.close()

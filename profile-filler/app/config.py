@@ -12,6 +12,7 @@ APP_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = APP_DIR.parent
 STATIC_DIR = APP_DIR / "static"
 SAMPLE_FILE_PATH = PROJECT_ROOT / "sample_profiles.xlsx"
+SAMPLE_CANDIDATES_PATH = PROJECT_ROOT / "sample_candidates.xlsx"
 
 
 def get_runtime_dir() -> Path:

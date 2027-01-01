@@ -13,6 +13,15 @@ htmlcov/
 
 # Local runtime uploads, checkpoints, and outputs
 runtime/
+*.jsonl
+checkpoint.json
+*_enriched.xlsx
+USCandidates*.xlsx
+
+# Keep only synthetic sample workbooks in git
+*.xlsx
+!sample_profiles.xlsx
+!sample_candidates.xlsx
 
 # OS & editor files
 .DS_Store

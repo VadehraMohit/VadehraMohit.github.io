@@ -52,14 +52,38 @@ class ExtractedProfile(BaseModel):
         default=None,
         description="Public source URL verifying the extracted profile information",
     )
+    public_linkedin_url: Optional[str] = Field(
+        default=None,
+        description="Resolved public LinkedIn /in/ URL when one is corroborated",
+    )
     confidence: Literal["high", "medium", "low"] = Field(
         default="low", description="Extraction confidence rating"
     )
     notes: str = Field(
         default="", description="Brief factual note about evidence or gaps"
     )
+    identity_overlap: Optional[bool] = Field(
+        default=None,
+        description="Whether historical employer or domain overlap was confirmed",
+    )
+    aggregator_only: Optional[bool] = Field(
+        default=None,
+        description="Whether the match relies only on a people-directory aggregator",
+    )
+    data_conflict: Optional[bool] = Field(
+        default=None,
+        description="Whether the stored URL or identity evidence conflicts",
+    )
 
-    @field_validator("name", "title", "company", "location", "source_url", mode="before")
+    @field_validator(
+        "name",
+        "title",
+        "company",
+        "location",
+        "source_url",
+        "public_linkedin_url",
+        mode="before",
+    )
     @classmethod
     def _empty_to_none(cls, value: Any) -> Optional[str]:
         if value is None:
@@ -143,6 +167,7 @@ class RowResult(BaseModel):
     extracted_company: Optional[str] = None
     extracted_location: Optional[str] = None
     source_url: Optional[str] = None
+    public_linkedin_url: Optional[str] = None
     confidence: Optional[Literal["high", "medium", "low"]] = None
     notes: str = ""
     http_status: Optional[int] = None
@@ -150,6 +175,15 @@ class RowResult(BaseModel):
     enrichment_method: Optional[str] = None
     duration_ms: Optional[int] = None
     updated_at: Optional[str] = None
+    normalized_url: Optional[str] = None
+    url_type: Optional[str] = None
+    verification_status: Optional[str] = None
+    changed_vs_jobadder: Optional[str] = None
+    pass_resolved: Optional[str] = None
+    data_conflict: Optional[bool] = None
+    identity_overlap: Optional[bool] = None
+    current_pass: Optional[str] = None
+    batch_number: Optional[int] = None
 
 
 class StartJobRequest(BaseModel):
@@ -168,10 +202,12 @@ class StartJobRequest(BaseModel):
     delay_max_sec: float = Field(default=4.5, ge=0.0, le=120.0)
     respect_robots_txt: bool = Field(default=True)
     use_playwright_fallback: bool = Field(default=False)
-    row_timeout_sec: float = Field(default=45.0, ge=5.0, le=180.0)
+    row_timeout_sec: float = Field(default=90.0, ge=5.0, le=180.0)
     max_retries: int = Field(default=3, ge=0, le=5)
     max_rows: int = Field(default=0, ge=0, le=100000)
     excel_flush_interval: int = Field(default=10, ge=1, le=500)
+    enable_two_pass: bool = Field(default=True)
+    batch_size: int = Field(default=50, ge=1, le=100)
 
     @field_validator("api_key")
     @classmethod
@@ -208,6 +244,8 @@ class ResumeJobRequest(BaseModel):
     enrichment_mode: Optional[EnrichmentMode] = None
     max_rows: Optional[int] = Field(default=None, ge=0, le=100000)
     excel_flush_interval: Optional[int] = Field(default=None, ge=1, le=500)
+    enable_two_pass: Optional[bool] = None
+    batch_size: Optional[int] = Field(default=None, ge=1, le=100)
     delay_min_sec: Optional[float] = Field(default=None, ge=0.0, le=60.0)
     delay_max_sec: Optional[float] = Field(default=None, ge=0.0, le=120.0)
     respect_robots_txt: Optional[bool] = None
@@ -231,6 +269,15 @@ class JobStats(BaseModel):
     skipped: int = 0
     errors: int = 0
     pending: int = 0
+    verified: int = 0
+    partial: int = 0
+    unverified: int = 0
+    pass1_resolved: int = 0
+    pass2_resolved: int = 0
+    unresolved: int = 0
+    data_conflicts: int = 0
+    current_batch: int = 0
+    total_batches: int = 0
 
 
 class JobRunSettings(BaseModel):
@@ -240,10 +287,12 @@ class JobRunSettings(BaseModel):
     delay_max_sec: float = 4.5
     respect_robots_txt: bool = True
     use_playwright_fallback: bool = False
-    row_timeout_sec: float = 45.0
+    row_timeout_sec: float = 90.0
     max_retries: int = 3
     max_rows: int = 0
     excel_flush_interval: int = 10
+    enable_two_pass: bool = True
+    batch_size: int = 50
 
 
 class JobSnapshot(BaseModel):
@@ -269,6 +318,9 @@ class JobSnapshot(BaseModel):
     error_message: Optional[str] = None
     stats: JobStats = Field(default_factory=JobStats)
     rows: List[RowResult] = Field(default_factory=list)
+    url_hygiene: Dict[str, Any] = Field(default_factory=dict)
+    current_pass: Optional[str] = None
+    current_batch: int = 0
 
 
 class SheetInspection(BaseModel):
@@ -283,6 +335,7 @@ class SheetInspection(BaseModel):
     linkedin_url_ratio: float = 0.0
     recommended_enrichment_mode: EnrichmentMode = "auto"
     preview_rows: List[Dict[str, str]] = Field(default_factory=list)
+    url_hygiene: Dict[str, Any] = Field(default_factory=dict)
 
 
 class UploadResponse(BaseModel):

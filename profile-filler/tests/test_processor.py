@@ -76,10 +76,11 @@ class _FakeProvider(AIProvider):
         self.direct_calls.append({"name": input_name, "url": url, "hints": context_hints})
         if self._fail_on_url and url == self._fail_on_url:
             raise ProviderError(f"Simulated upstream failure for {self._api_key}")
+        company = (context_hints or {}).get("JobAdder employer") or "Example Corp"
         return ExtractedProfile(
             name=input_name or "Extracted Person",
             title="Staff Engineer",
-            company="Example Corp",
+            company=company,
             location="Sydney, AU",
             source_url=url,
             confidence="high",
@@ -93,14 +94,24 @@ class _FakeProvider(AIProvider):
         url: str = "",
         context_hints: Optional[Dict[str, str]] = None,
         slug_hint: str = "",
+        search_pass: str = "pass1",
+        pass1_notes: str = "",
+        missing_fields: Optional[List[str]] = None,
     ) -> ExtractedProfile:
         self.search_calls.append(
-            {"name": input_name, "url": url, "hints": context_hints, "slug": slug_hint}
+            {
+                "name": input_name,
+                "url": url,
+                "hints": context_hints,
+                "slug": slug_hint,
+                "search_pass": search_pass,
+            }
         )
+        company = (context_hints or {}).get("JobAdder employer") or "CleanGrid Energy"
         return ExtractedProfile(
             name=input_name or "Searched Person",
             title="Director of Renewables",
-            company="CleanGrid Energy",
+            company=company,
             location="Austin, TX",
             source_url="https://cleangrid.example/team",
             confidence="high",
@@ -216,7 +227,7 @@ async def test_atomic_row_isolation_and_secret_free_checkpoints(tmp_path: Path) 
         headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
         col_idx = {h: i + 1 for i, h in enumerate(headers)}
         assert ws.cell(row=7, column=col_idx["Extracted Title"]).value == "Staff Engineer"
-        ai_note = str(ws.cell(row=5, column=col_idx["Extraction Notes"]).value or "")
+        ai_note = str(ws.cell(row=5, column=col_idx["Notes"]).value or "")
         assert secret_key not in ai_note
     finally:
         wb.close()
@@ -514,6 +525,8 @@ async def test_row_timeout_isolation_continues_batch(tmp_path: Path) -> None:
         max_retries=0,
         max_rows=0,
         excel_flush_interval=10,
+        enable_two_pass=False,
+        batch_size=50,
     )
     await manager.start_job(upload.job_id, req)
     record = manager.get_job(upload.job_id)
@@ -526,3 +539,122 @@ async def test_row_timeout_isolation_continues_batch(tmp_path: Path) -> None:
     assert snap.rows[0].status == RowStatus.ERROR
     assert "timed out" in snap.rows[0].notes.lower()
     assert snap.rows[1].status == RowStatus.SUCCESS
+
+
+class _TwoPassProvider(_FakeProvider):
+    async def search_and_extract_profile(
+        self,
+        *,
+        input_name: str,
+        url: str = "",
+        context_hints: Optional[Dict[str, str]] = None,
+        slug_hint: str = "",
+        search_pass: str = "pass1",
+        pass1_notes: str = "",
+        missing_fields: Optional[List[str]] = None,
+    ) -> ExtractedProfile:
+        self.search_calls.append(
+            {
+                "name": input_name,
+                "url": url,
+                "hints": context_hints,
+                "slug": slug_hint,
+                "search_pass": search_pass,
+            }
+        )
+        company = (context_hints or {}).get("JobAdder employer") or "SunGrid LLC"
+        if search_pass == "pass1":
+            return ExtractedProfile(
+                name=input_name,
+                title=None,
+                company=company,
+                location="Austin, TX",
+                source_url="https://sungrid.example/about",
+                confidence="medium",
+                notes="Pass 1 found employer and location only",
+            )
+        return ExtractedProfile(
+            name=input_name,
+            title="Project Director",
+            company=company,
+            location="Austin, TX",
+            source_url="https://sungrid.example/team",
+            public_linkedin_url="https://www.linkedin.com/in/jane-example",
+            confidence="high",
+            notes="Pass 2 confirmed title on the company team page",
+        )
+
+
+@pytest.mark.asyncio
+async def test_two_pass_fills_partial_rows_and_writes_provenance(tmp_path: Path) -> None:
+    xlsx_bytes = build_xlsx_bytes(
+        headers=[
+            "Candidate",
+            "JobAdder employer",
+            "JobAdder LinkedIn",
+            "Location found",
+            "Job title found",
+            "Employer found",
+        ],
+        rows=[
+            [
+                "Jane Example",
+                "SunGrid LLC",
+                "https://www.linkedin.com/in/jane-example/detail/contact-info/",
+                None,
+                None,
+                None,
+            ]
+        ],
+        sheet_name="US",
+    )
+    manager = JobManager(
+        jobs_root=tmp_path / "jobs",
+        fetcher_factory=lambda _s: _FakeFetcher({}),  # type: ignore[arg-type]
+        provider_factory=lambda _pid, key, model, _t: _TwoPassProvider(api_key=key, model=model),
+    )
+    upload = manager.create_job_from_upload("twopass.xlsx", xlsx_bytes)
+    req = StartJobRequest(
+        sheet_name="US",
+        name_column="Candidate",
+        url_column="JobAdder LinkedIn",
+        context_columns=["JobAdder employer"],
+        target_columns=TargetColumnMapping(
+            name="__skip__",
+            title="Job title found",
+            company="Employer found",
+            location="Location found",
+        ),
+        enrichment_mode="web_search",
+        provider="openai",
+        model="gpt-4o-mini",
+        api_key=SecretStr("sk-two-pass"),
+        enable_two_pass=True,
+        batch_size=50,
+    )
+    await manager.start_job(upload.job_id, req)
+    record = manager.get_job(upload.job_id)
+    assert record is not None and record.task is not None
+    await record.task
+
+    snap = manager.get_snapshot(upload.job_id)
+    assert snap is not None
+    row = snap.rows[0]
+    assert row.verification_status == "Verified"
+    assert row.pass_resolved == "Pass 2"
+    assert row.extracted_title == "Project Director"
+    assert row.normalized_url == "https://www.linkedin.com/in/jane-example"
+    assert record.jsonl_path.exists()
+    assert snap.stats.pass2_resolved == 1
+
+    wb = openpyxl.load_workbook(record.output_path)
+    try:
+        ws = wb["US"]
+        headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
+        col = {h: i + 1 for i, h in enumerate(headers)}
+        assert ws.cell(row=2, column=col["Job title found"]).value == "Project Director"
+        assert ws.cell(row=2, column=col["Pass Resolved"]).value == "Pass 2"
+        assert ws.cell(row=2, column=col["Verification Status"]).value == "Verified"
+    finally:
+        wb.close()
+

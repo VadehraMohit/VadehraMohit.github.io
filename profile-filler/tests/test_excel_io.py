@@ -96,6 +96,8 @@ def test_inspect_workbook_detects_empty_targets_context_and_linkedin_mode(tmp_pa
     ]
     assert s.linkedin_url_ratio == 1.0
     assert s.recommended_enrichment_mode == "web_search"
+    assert s.url_hygiene["url_type_counts"]["public_in"] == 1
+    assert s.url_hygiene["url_type_counts"]["enterprise_recruiter"] == 1
 
 
 def test_inspect_workbook_multi_sheet_and_blank_rows(tmp_path: Path) -> None:
@@ -203,7 +205,7 @@ def test_write_results_preserves_original_columns_and_is_idempotent(tmp_path: Pa
         assert ws.cell(row=2, column=col_idx["Source URL"]).value == "https://example.org/ada"
         assert ws.cell(row=2, column=col_idx["Extraction Status"]).value == "success"
         assert ws.cell(row=3, column=col_idx["Extraction Status"]).value == "blocked"
-        assert "403" in ws.cell(row=3, column=col_idx["Extraction Notes"]).value
+        assert "403" in ws.cell(row=3, column=col_idx["Notes"]).value
     finally:
         wb.close()
 
@@ -251,19 +253,22 @@ def test_write_results_maps_directly_into_existing_target_columns_and_skips_name
         assert "Extracted Title" not in headers
         assert "Extracted Company" not in headers
         assert "Extracted Location" not in headers
-        assert headers == [
+        assert headers[:4] == [
             "Candidate",
             "Location found",
             "Job title found",
             "Employer found",
-            "Source URL",
-            "Confidence",
-            "Extraction Status",
-            "Extraction Notes",
         ]
+        assert "Verification Status" in headers
+        assert "Changed vs JobAdder" in headers
+        assert "Pass Resolved" in headers
+        assert "Public LinkedIn URL" in headers
+        assert "Data Conflict" in headers
+        assert "Notes" in headers
         assert ws.cell(row=2, column=2).value == "Austin, TX"
         assert ws.cell(row=2, column=3).value == "VP Solar Development"
         assert ws.cell(row=2, column=4).value == "Helios Renewables"
-        assert ws.cell(row=2, column=5).value == "https://helios.example/team/jane"
+        source_col = headers.index("Source URL") + 1
+        assert ws.cell(row=2, column=source_col).value == "https://helios.example/team/jane"
     finally:
         wb.close()

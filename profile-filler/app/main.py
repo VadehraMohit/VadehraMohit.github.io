@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from app import __version__
 from app.config import (
     MAX_UPLOAD_BYTES,
+    SAMPLE_CANDIDATES_PATH,
     SAMPLE_FILE_PATH,
     STATIC_DIR,
     list_provider_specs,
@@ -123,6 +124,16 @@ def create_app(job_manager: Optional[JobManager] = None) -> FastAPI:
                 status_code=400, detail=f"Could not read Excel workbook: {exc}"
             ) from exc
 
+    @app.get("/api/sample/candidates")
+    async def download_candidate_sample() -> FileResponse:
+        if not SAMPLE_CANDIDATES_PATH.exists():
+            raise HTTPException(status_code=404, detail="Candidate sample workbook not found.")
+        return FileResponse(
+            SAMPLE_CANDIDATES_PATH,
+            filename="sample_candidates.xlsx",
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
     @app.post("/api/upload/sample", response_model=UploadResponse)
     async def upload_sample_workbook(request: Request) -> UploadResponse:
         mgr: JobManager = request.app.state.job_manager
@@ -130,6 +141,15 @@ def create_app(job_manager: Optional[JobManager] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Sample workbook not found.")
         return mgr.create_job_from_upload(
             SAMPLE_FILE_PATH.name, SAMPLE_FILE_PATH.read_bytes()
+        )
+
+    @app.post("/api/upload/sample-candidates", response_model=UploadResponse)
+    async def upload_candidate_sample_workbook(request: Request) -> UploadResponse:
+        mgr: JobManager = request.app.state.job_manager
+        if not SAMPLE_CANDIDATES_PATH.exists():
+            raise HTTPException(status_code=404, detail="Candidate sample workbook not found.")
+        return mgr.create_job_from_upload(
+            SAMPLE_CANDIDATES_PATH.name, SAMPLE_CANDIDATES_PATH.read_bytes()
         )
 
     @app.post("/api/jobs/{job_id}/start", response_model=JobSnapshot)

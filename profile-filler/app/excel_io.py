@@ -23,16 +23,22 @@ from app.models import (
     SheetInspection,
     TargetColumnMapping,
 )
+from app.url_hygiene import summarize_url_hygiene
 
 OUTPUT_COLUMNS: Tuple[str, ...] = (
     "Extracted Name",
     "Extracted Title",
     "Extracted Company",
     "Extracted Location",
-    "Source URL",
+    "Verification Status",
     "Confidence",
+    "Changed vs JobAdder",
+    "Pass Resolved",
+    "Public LinkedIn URL",
+    "Source URL",
+    "Data Conflict",
     "Extraction Status",
-    "Extraction Notes",
+    "Notes",
 )
 
 FIELD_DEFAULT_HEADERS: Dict[str, str] = {
@@ -43,10 +49,15 @@ FIELD_DEFAULT_HEADERS: Dict[str, str] = {
 }
 
 METADATA_OUTPUT_COLUMNS: Tuple[str, ...] = (
-    "Source URL",
+    "Verification Status",
     "Confidence",
+    "Changed vs JobAdder",
+    "Pass Resolved",
+    "Public LinkedIn URL",
+    "Source URL",
+    "Data Conflict",
     "Extraction Status",
-    "Extraction Notes",
+    "Notes",
 )
 
 _NAME_HEADER_EXACT = {
@@ -308,8 +319,7 @@ def inspect_workbook(path: Path, preview_limit: int = 5) -> Tuple[List[SheetInsp
                     val = raw_row[i] if i < len(raw_row) else None
                     if val is not None and str(val).strip() != "":
                         nonempty_counts[h] += 1
-                        if len(url_values_per_col[i]) < 200:
-                            url_values_per_col[i].append(str(val).strip())
+                        url_values_per_col[i].append(str(val).strip())
 
                 if len(sample_for_detection) < 25:
                     row_dict = {
@@ -330,12 +340,14 @@ def inspect_workbook(path: Path, preview_limit: int = 5) -> Tuple[List[SheetInsp
             )
 
             linkedin_ratio = 0.0
+            url_hygiene: Dict[str, object] = {}
             if detected_url and detected_url in headers:
                 u_idx = headers.index(detected_url)
                 u_vals = url_values_per_col[u_idx]
                 if u_vals:
                     li_hits = sum(1 for v in u_vals if _is_linkedin_url(v))
                     linkedin_ratio = round(li_hits / len(u_vals), 3)
+                url_hygiene = summarize_url_hygiene(u_vals).as_dict()
 
             recommended_mode: EnrichmentMode = (
                 "web_search" if linkedin_ratio >= 0.8 else "auto"
@@ -354,6 +366,7 @@ def inspect_workbook(path: Path, preview_limit: int = 5) -> Tuple[List[SheetInsp
                     linkedin_url_ratio=linkedin_ratio,
                     recommended_enrichment_mode=recommended_mode,
                     preview_rows=preview_rows,
+                    url_hygiene=url_hygiene,
                 )
             )
 
@@ -548,16 +561,26 @@ def write_results_workbook(
                 cell = ws.cell(row=r, column=col_idx, value=val)
                 cell.alignment = Alignment(vertical="top")
 
+            conflict_label = ""
+            if row_res.data_conflict is True:
+                conflict_label = "Yes"
+            elif row_res.data_conflict is False:
+                conflict_label = "No"
             meta_vals = {
-                "Source URL": row_res.source_url or "",
+                "Verification Status": row_res.verification_status or "",
                 "Confidence": row_res.confidence or "",
+                "Changed vs JobAdder": row_res.changed_vs_jobadder or "",
+                "Pass Resolved": row_res.pass_resolved or "",
+                "Public LinkedIn URL": row_res.public_linkedin_url or "",
+                "Source URL": row_res.source_url or "",
+                "Data Conflict": conflict_label,
                 "Extraction Status": row_res.status.value,
-                "Extraction Notes": row_res.notes or "",
+                "Notes": row_res.notes or "",
             }
             for col_name, val in meta_vals.items():
                 cell = ws.cell(row=r, column=meta_col_indices[col_name], value=val)
                 cell.alignment = Alignment(
-                    vertical="top", wrap_text=(col_name == "Extraction Notes")
+                    vertical="top", wrap_text=(col_name == "Notes")
                 )
                 if col_name == "Extraction Status":
                     fill = _STATUS_FILLS.get(row_res.status)
@@ -571,10 +594,15 @@ def write_results_workbook(
             "Extracted Title": 30,
             "Extracted Company": 26,
             "Extracted Location": 24,
-            "Source URL": 36,
+            "Verification Status": 18,
             "Confidence": 13,
+            "Changed vs JobAdder": 18,
+            "Pass Resolved": 14,
+            "Public LinkedIn URL": 36,
+            "Source URL": 36,
+            "Data Conflict": 14,
             "Extraction Status": 18,
-            "Extraction Notes": 44,
+            "Notes": 44,
         }
         for col_name, col_idx in appended_cols.items():
             width = widths.get(col_name, 24)

@@ -23,6 +23,8 @@
     dropzone: document.getElementById("dropzone"),
     fileInput: document.getElementById("fileInput"),
     loadSampleBtn: document.getElementById("loadSampleBtn"),
+    loadCandidatesSampleBtn: document.getElementById("loadCandidatesSampleBtn"),
+    urlHygienePanel: document.getElementById("urlHygienePanel"),
     changeFileBtn: document.getElementById("changeFileBtn"),
     fileSummary: document.getElementById("fileSummary"),
     fileName: document.getElementById("fileName"),
@@ -48,6 +50,9 @@
     toggleKeyBtn: document.getElementById("toggleKeyBtn"),
     maxRowsInput: document.getElementById("maxRowsInput"),
     flushIntervalInput: document.getElementById("flushIntervalInput"),
+    batchSizeInput: document.getElementById("batchSizeInput"),
+    twoPassCheckbox: document.getElementById("twoPassCheckbox"),
+    timeoutInputVisible: document.getElementById("timeoutInputVisible"),
     delayMinInput: document.getElementById("delayMinInput"),
     delayMaxInput: document.getElementById("delayMaxInput"),
     timeoutInput: document.getElementById("timeoutInput"),
@@ -63,8 +68,10 @@
     jobSubtitle: document.getElementById("jobSubtitle"),
     jobStatusPill: document.getElementById("jobStatusPill"),
     statTotal: document.getElementById("statTotal"),
-    statSucceeded: document.getElementById("statSucceeded"),
-    statBlocked: document.getElementById("statBlocked"),
+    statVerified: document.getElementById("statVerified"),
+    statPartial: document.getElementById("statPartial"),
+    statPasses: document.getElementById("statPasses"),
+    statConflicts: document.getElementById("statConflicts"),
     statErrors: document.getElementById("statErrors"),
     progressText: document.getElementById("progressText"),
     progressPct: document.getElementById("progressPct"),
@@ -145,10 +152,17 @@
     const blocked = (stats.blocked || 0) + (stats.skipped || 0);
     const errors = stats.errors || 0;
     const pending = stats.pending || 0;
+    const verified = stats.verified || 0;
+    const partial = stats.partial || 0;
+    const pass1 = stats.pass1_resolved || 0;
+    const pass2 = stats.pass2_resolved || 0;
+    const conflicts = stats.data_conflicts || 0;
 
     els.statTotal.textContent = String(total);
-    els.statSucceeded.textContent = String(succeeded);
-    els.statBlocked.textContent = String(blocked);
+    els.statVerified.textContent = String(verified || succeeded);
+    els.statPartial.textContent = String(partial);
+    els.statPasses.textContent = `${pass1} / ${pass2}`;
+    els.statConflicts.textContent = String(conflicts);
     els.statErrors.textContent = String(errors);
 
     const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
@@ -159,7 +173,11 @@
     if (total === 0) {
       els.progressText.textContent = "Waiting for upload";
     } else if (state.jobStatus === "running") {
-      els.progressText.textContent = `Processing row ${Math.min(completed + 1, total)} of ${total}…`;
+      const batchBit =
+        stats.total_batches > 0
+          ? ` · batch ${stats.current_batch || 1}/${stats.total_batches}`
+          : "";
+      els.progressText.textContent = `Processing row ${Math.min(completed + 1, total)} of ${total}${batchBit}…`;
     } else if (state.jobStatus === "completed" && pending > 0) {
       els.progressText.textContent = `Pilot batch finished (${completed}/${total} done; ${pending} pending — click Resume)`;
     } else if (state.jobStatus === "completed") {
@@ -220,17 +238,20 @@
         const confBadge = row.confidence
           ? ` <span class="muted small">(${escapeHtml(row.confidence)})</span>`
           : "";
+        const verify = row.verification_status || row.status;
+        const passLabel = row.current_pass || row.pass_resolved || "—";
+        const conflictBit = row.data_conflict ? ` <span class="muted small">conflict</span>` : "";
 
         return `
           <tr>
             <td>${escapeHtml(row.row_index)}</td>
             <td>${escapeHtml(row.input_name || "—")}</td>
-            <td>${escapeHtml(row.extracted_name || "—")}</td>
             <td>${escapeHtml(row.extracted_title || "—")}</td>
             <td>${escapeHtml(row.extracted_company || "—")}</td>
             <td>${escapeHtml(row.extracted_location || "—")}</td>
+            <td><span class="status-pill status-${escapeHtml(row.status)}">${escapeHtml(verify)}</span>${confBadge}${conflictBit}</td>
+            <td>${escapeHtml(passLabel)}</td>
             <td class="url-cell">${urlMarkup}</td>
-            <td><span class="status-pill status-${escapeHtml(row.status)}">${escapeHtml(row.status)}</span>${confBadge}</td>
             <td class="notes-cell">${escapeHtml(row.notes || "")}</td>
           </tr>`;
       })
@@ -415,7 +436,29 @@
     }
 
     setEnrichmentMode(sheet.recommended_enrichment_mode || "auto");
+    renderUrlHygiene(sheet.url_hygiene || {});
     renderPreviewRows(sheet);
+  }
+
+  function renderUrlHygiene(hygiene) {
+    if (!hygiene || !hygiene.total_rows) {
+      els.urlHygienePanel.classList.add("hidden");
+      els.urlHygienePanel.innerHTML = "";
+      return;
+    }
+    const types = hygiene.url_type_counts || {};
+    const fixes = hygiene.normalization_fixes || {};
+    const typeBits = Object.keys(types)
+      .map((k) => `${escapeHtml(k)}: ${types[k]}`)
+      .join(" · ");
+    const fixBits = Object.keys(fixes)
+      .map((k) => `${escapeHtml(k.replace(/_/g, " "))}: ${fixes[k]}`)
+      .join(" · ");
+    els.urlHygienePanel.innerHTML = `
+      <strong>URL hygiene</strong> — ${hygiene.changed_count || 0} of ${hygiene.total_rows} URLs normalized.
+      <div>${typeBits || "No URL types detected."}</div>
+      <div>${fixBits || "No URL cleanup needed."}</div>`;
+    els.urlHygienePanel.classList.remove("hidden");
   }
 
   function applyUploadResponse(data) {
@@ -476,6 +519,20 @@
       applyUploadResponse(payload);
     } catch (err) {
       showError(err.message || "Could not load sample workbook.");
+    }
+  }
+
+  async function loadCandidateSample() {
+    showError("");
+    try {
+      const resp = await fetch("/api/upload/sample-candidates", { method: "POST" });
+      const payload = await resp.json();
+      if (!resp.ok) {
+        throw new Error(payload.detail || "Could not load candidate sample file.");
+      }
+      applyUploadResponse(payload);
+    } catch (err) {
+      showError(err.message || "Could not load candidate sample workbook.");
     }
   }
 
@@ -596,10 +653,12 @@
       api_key: apiKey,
       delay_min_sec: Number(els.delayMinInput.value) || 0,
       delay_max_sec: Number(els.delayMaxInput.value) || 0,
-      row_timeout_sec: Number(els.timeoutInput.value) || 45,
+      row_timeout_sec: Number(els.timeoutInputVisible.value || els.timeoutInput.value) || 90,
       max_retries: Number(els.retriesInput.value) || 0,
       max_rows: Math.max(0, Number(els.maxRowsInput.value) || 0),
       excel_flush_interval: flushEvery,
+      enable_two_pass: Boolean(els.twoPassCheckbox.checked),
+      batch_size: Math.min(100, Math.max(1, Number(els.batchSizeInput.value) || 50)),
       respect_robots_txt: els.robotsCheckbox.checked,
       use_playwright_fallback: els.playwrightCheckbox.checked,
     };
@@ -644,6 +703,8 @@
       enrichment_mode: state.enrichmentMode,
       max_rows: Math.max(0, Number(els.maxRowsInput.value) || 0),
       excel_flush_interval: Math.max(1, Number(els.flushIntervalInput.value) || 10),
+      enable_two_pass: Boolean(els.twoPassCheckbox.checked),
+      batch_size: Math.min(100, Math.max(1, Number(els.batchSizeInput.value) || 50)),
     };
 
     try {
@@ -734,6 +795,7 @@
 
   els.changeFileBtn.addEventListener("click", () => els.fileInput.click());
   els.loadSampleBtn.addEventListener("click", loadSample);
+  els.loadCandidatesSampleBtn.addEventListener("click", loadCandidateSample);
 
   els.sheetSelect.addEventListener("change", () => {
     populateSheetControls(els.sheetSelect.value);

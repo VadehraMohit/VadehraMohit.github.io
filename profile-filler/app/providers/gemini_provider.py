@@ -94,6 +94,9 @@ class GeminiProvider(AIProvider):
         url: str = "",
         context_hints: Optional[Dict[str, str]] = None,
         slug_hint: str = "",
+        search_pass: str = "pass1",
+        pass1_notes: str = "",
+        missing_fields: Optional[List[str]] = None,
     ) -> ExtractedProfile:
         endpoint = f"{GEMINI_API_BASE}/{self.model}:generateContent"
         payload: Dict[str, Any] = {
@@ -110,6 +113,9 @@ class GeminiProvider(AIProvider):
                                 url=url,
                                 context_hints=context_hints,
                                 slug_hint=slug_hint,
+                                search_pass=search_pass,
+                                pass1_notes=pass1_notes,
+                                missing_fields=missing_fields,
                             )
                         }
                     ],

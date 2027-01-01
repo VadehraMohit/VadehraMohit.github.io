@@ -29,20 +29,38 @@ WEB_SEARCH_SYSTEM_PROMPT = (
     "You are a careful public-web research and profile-verification assistant. "
     "Use your built-in web search tool to find the person's CURRENT professional title, "
     "current employer/company, and current geographic location from publicly accessible web sources "
-    "(company team/leadership pages, press releases, conference speaker bios, public registries, "
-    "news articles, Wikipedia, GitHub, or indexed public snippets).\n"
+    "(indexed public profiles, company team/leadership pages, press releases, conference speaker bios, "
+    "utility or regulatory filings, public registries, news articles, Wikipedia, GitHub, or indexed snippets).\n"
     "Rules:\n"
     "1. Use the spreadsheet context hints (such as prior employer, prior title, location, or "
     "industry evidence) and any profile slug ONLY to disambiguate the right individual — do NOT "
     "blindly copy outdated prior values if public web sources show a newer role, employer, or location.\n"
-    "2. If public web sources do not clearly confirm a field for this specific person, return null "
+    "2. Never trust a stored profile slug by itself. Require historical employer or industry-domain "
+    "overlap before accepting a match. If the slug belongs to a different person, set data_conflict true "
+    "and leave unconfirmed fields null.\n"
+    "3. Prefer dated primary sources. People-directory aggregators (Wiza, ContactOut, RocketReach, "
+    "ZoomInfo, SignalHire, ConnectPlex, and similar) may corroborate history but must not be treated as "
+    "current truth; if only aggregator evidence exists, set aggregator_only true and confidence no higher than medium.\n"
+    "4. If public web sources do not clearly confirm a field for this specific person, return null "
     "for that field rather than guessing.\n"
-    "3. Return ONLY a single valid JSON object with keys: "
-    '"name", "title", "company", "location", "source_url", "confidence", "notes".\n'
-    '4. "source_url" must be the primary public URL that verifies the current information (or null if none).\n'
-    '5. "confidence" must be "high" (clear match on current role/employer), "medium" (partial or slightly dated), '
+    "5. Return ONLY a single valid JSON object with keys: "
+    '"name", "title", "company", "location", "source_url", "public_linkedin_url", "confidence", '
+    '"notes", "identity_overlap", "aggregator_only", "data_conflict".\n'
+    '6. "source_url" must be the primary public URL that verifies the current information (or null if none).\n'
+    '7. "public_linkedin_url" must be a public https://www.linkedin.com/in/... URL when corroborated, else null. '
+    "Never invent a URL and never use a private Recruiter URL as the public profile.\n"
+    '8. "confidence" must be "high" (clear match on current role/employer), "medium" (partial or slightly dated), '
     'or "low" (ambiguous or unverified).\n'
-    '6. "notes" must be a brief (<= 180 chars) factual summary citing what was verified or whether role/employer changed.'
+    '9. "notes" must be a brief factual summary citing what was verified, whether role/employer changed, '
+    "and any identity or URL conflict."
+)
+
+PASS2_SEARCH_INSTRUCTIONS = (
+    "This is Pass 2 targeted disambiguation after Pass 1 left the row Partial, Unverified, or conflicted. "
+    "Run additional public searches using alternative names or nicknames, company team pages, press releases, "
+    "LinkedIn public posts announcing job changes, utility/regulatory filings, conference bios, and directories. "
+    "Fill only fields that Pass 1 left blank or that Pass 1 got wrong because of a stale or wrong-person URL. "
+    "Do not use paid enrichment APIs, LinkedIn login, or CAPTCHA bypass."
 )
 
 
@@ -88,19 +106,32 @@ def build_web_search_prompt(
     url: str,
     context_hints: Optional[Dict[str, str]] = None,
     slug_hint: str = "",
+    search_pass: str = "pass1",
+    pass1_notes: str = "",
+    missing_fields: Optional[List[str]] = None,
 ) -> str:
     name_line = input_name.strip() if input_name and input_name.strip() else "(not provided)"
     hints_block = _format_context_hints(context_hints)
     slug_line = f"URL Disambiguation Hint: {slug_hint}\n" if slug_hint else ""
     ref_url_line = f"Spreadsheet Reference URL: {url}\n" if url else ""
+    pass_block = ""
+    if search_pass == "pass2":
+        missing = ", ".join(missing_fields or []) or "any unconfirmed fields"
+        pass_block = (
+            f"{PASS2_SEARCH_INSTRUCTIONS}\n"
+            f"Pass 1 notes: {pass1_notes or '(none)'}\n"
+            f"Fields still needing confirmation: {missing}\n"
+        )
     return (
         f"Candidate / Person Name: {name_line}\n"
         f"{ref_url_line}"
         f"{slug_line}"
         f"{hints_block}\n"
+        f"{pass_block}"
         "Search public web sources to verify this person's CURRENT job title, CURRENT employer/company, "
         "and CURRENT location.\n"
-        "Return ONLY valid JSON with keys: name, title, company, location, source_url, confidence, notes."
+        "Return ONLY valid JSON with keys: name, title, company, location, source_url, "
+        "public_linkedin_url, confidence, notes, identity_overlap, aggregator_only, data_conflict."
     )
 
 
@@ -200,6 +231,9 @@ class AIProvider(abc.ABC):
         url: str = "",
         context_hints: Optional[Dict[str, str]] = None,
         slug_hint: str = "",
+        search_pass: str = "pass1",
+        pass1_notes: str = "",
+        missing_fields: Optional[List[str]] = None,
     ) -> ExtractedProfile:
         """Search public web sources via the provider's built-in search tool and extract fields."""
 

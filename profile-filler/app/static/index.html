@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Profile Filler — Local Data Extraction Tool</title>
+  <title>Profile Filler v2 — Local Data Extraction &amp; Web-Search Enrichment</title>
   <link
     rel="icon"
     type="image/svg+xml"
@@ -23,8 +23,8 @@
           </svg>
         </div>
         <div>
-          <h1>Profile Filler</h1>
-          <p class="subtitle">Local Excel profile enrichment with your own AI key</p>
+          <h1>Profile Filler <span class="version-pill">v2</span></h1>
+          <p class="subtitle">Local Excel enrichment via polite fetching &amp; native AI web search</p>
         </div>
       </div>
 
@@ -55,7 +55,7 @@
           <div class="card-header">
             <div class="step-label">
               <span class="step-num">1</span>
-              <h2>Upload Excel Workbook</h2>
+              <h2>Upload Excel &amp; Map Columns</h2>
             </div>
             <button type="button" id="loadSampleBtn" class="btn-link">Use sample file</button>
           </div>
@@ -63,7 +63,7 @@
           <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload .xlsx file">
             <input type="file" id="fileInput" accept=".xlsx" hidden />
             <div class="dropzone-icon" aria-hidden="true">
-              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
                 <polyline points="14 2 14 8 20 8"></polyline>
                 <path d="M12 18v-6"></path>
@@ -71,7 +71,7 @@
               </svg>
             </div>
             <p class="dropzone-title">Drop your <strong>.xlsx</strong> file here or <span class="accent-text">browse</span></p>
-            <p class="dropzone-hint">Original columns are preserved; Name, Title, Company, Location &amp; Notes are appended.</p>
+            <p class="dropzone-hint">Auto-detects Name, URL, context hints &amp; empty destination columns.</p>
           </div>
 
           <div id="fileSummary" class="file-summary hidden">
@@ -83,6 +83,8 @@
             <button type="button" id="changeFileBtn" class="btn-link">Replace</button>
           </div>
 
+          <div id="linkedinNotice" class="notice-banner hidden"></div>
+
           <div id="columnMapping" class="mapping-grid hidden">
             <label class="field span-2">
               <span>Worksheet</span>
@@ -93,20 +95,65 @@
               <select id="nameColSelect"></select>
             </label>
             <label class="field">
-              <span>URL Column <em class="required">*</em></span>
+              <span>URL Column</span>
               <select id="urlColSelect"></select>
             </label>
+
+            <div class="span-2">
+              <div class="sub-label">Context Hint Columns <span class="optional">(click to toggle disambiguation hints)</span></div>
+              <div id="contextChips" class="chip-group"></div>
+            </div>
+
+            <details class="sub-details span-2" id="targetDetails">
+              <summary>
+                <span>Output Target Columns</span>
+                <span id="targetSummaryMeta" class="summary-meta">Auto-mapped</span>
+              </summary>
+              <div class="target-grid">
+                <label class="field">
+                  <span>Write Name to</span>
+                  <select id="targetNameSelect"></select>
+                </label>
+                <label class="field">
+                  <span>Write Title to</span>
+                  <select id="targetTitleSelect"></select>
+                </label>
+                <label class="field">
+                  <span>Write Company to</span>
+                  <select id="targetCompanySelect"></select>
+                </label>
+                <label class="field">
+                  <span>Write Location to</span>
+                  <select id="targetLocationSelect"></select>
+                </label>
+              </div>
+            </details>
           </div>
         </div>
 
-        <!-- Step 2: AI Provider -->
+        <!-- Step 2: AI Provider & Enrichment Mode -->
         <div class="card">
           <div class="card-header">
             <div class="step-label">
               <span class="step-num">2</span>
-              <h2>AI Provider &amp; API Key</h2>
+              <h2>Enrichment Mode &amp; AI Key</h2>
             </div>
             <a id="providerDocsLink" class="btn-link" href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">Get API key ↗</a>
+          </div>
+
+          <div class="mode-group" role="radiogroup" aria-label="Enrichment Mode">
+            <button type="button" class="mode-btn active" data-mode="auto" role="radio" aria-checked="true">
+              <strong>Auto</strong>
+              <span>Fetch + Web Search</span>
+            </button>
+            <button type="button" class="mode-btn" data-mode="web_search" role="radio" aria-checked="false">
+              <strong>Web Search</strong>
+              <span>LinkedIn / Public</span>
+            </button>
+            <button type="button" class="mode-btn" data-mode="direct_fetch" role="radio" aria-checked="false">
+              <strong>Direct Fetch</strong>
+              <span>URL HTML Only</span>
+            </button>
           </div>
 
           <div id="providerCards" class="provider-grid" role="radiogroup" aria-label="Select AI Provider">
@@ -141,22 +188,32 @@
                 </svg>
               </button>
             </div>
-            <span class="field-hint">Kept in memory only during this batch. Never logged, saved to disk, or included in exports.</span>
+            <span class="field-hint">Single key powers both extraction &amp; built-in web search. RAM only; never saved or logged.</span>
           </label>
         </div>
 
-        <!-- Step 3: Polite Fetching & Run Controls -->
+        <!-- Step 3: Batch Durability, Polite Fetching & Actions -->
         <div class="card">
           <details class="advanced-details">
             <summary>
               <span class="step-label">
                 <span class="step-num">3</span>
-                <span>Polite Fetching &amp; Safety Settings</span>
+                <span>Batch, Pacing &amp; Safety Settings</span>
               </span>
-              <span class="summary-meta">Pacing, robots.txt, JS fallback</span>
+              <span class="summary-meta">Pilot limit, checkpoints, robots.txt</span>
             </summary>
 
             <div class="advanced-body">
+              <div class="form-row two-col">
+                <label class="field">
+                  <span>Pilot Row Limit <em class="optional">(0 = all)</em></span>
+                  <input type="number" id="maxRowsInput" min="0" max="100000" step="5" value="0" />
+                </label>
+                <label class="field">
+                  <span>Excel Save Every (rows)</span>
+                  <input type="number" id="flushIntervalInput" min="1" max="500" step="1" value="10" />
+                </label>
+              </div>
               <div class="form-row two-col">
                 <label class="field">
                   <span>Min Delay (sec)</span>
@@ -182,7 +239,7 @@
                 <input type="checkbox" id="robotsCheckbox" checked />
                 <div>
                   <strong>Respect robots.txt</strong>
-                  <span>Skip URLs disallowed by a site's public crawl policy.</span>
+                  <span>Skip URLs disallowed by a site's public crawl policy during direct fetches.</span>
                 </div>
               </label>
 
@@ -205,6 +262,9 @@
               </svg>
               Start Extraction
             </button>
+            <button type="button" id="resumeBtn" class="btn btn-secondary hidden">
+              Resume Pending
+            </button>
             <button type="button" id="cancelBtn" class="btn btn-danger hidden">
               Cancel Job
             </button>
@@ -226,7 +286,7 @@
           <div class="results-header">
             <div>
               <h2>Live Extraction Monitor</h2>
-              <p id="jobSubtitle" class="muted">Upload an Excel workbook and choose your AI provider to begin.</p>
+              <p id="jobSubtitle" class="muted">Upload an Excel workbook and choose your enrichment mode &amp; AI provider to begin.</p>
             </div>
             <span id="jobStatusPill" class="status-pill status-idle">Ready</span>
           </div>
@@ -267,8 +327,9 @@
               <button type="button" class="filter-pill" data-filter="blocked">Blocked</button>
               <button type="button" class="filter-pill" data-filter="skipped">Skipped</button>
               <button type="button" class="filter-pill" data-filter="error">Errors</button>
+              <button type="button" class="filter-pill" data-filter="pending">Pending</button>
             </div>
-            <span id="checkpointNote" class="muted small">Incremental checkpoints save after every row.</span>
+            <span id="checkpointNote" class="muted small">JSON checkpoint saves every row; Excel flushes every 10 rows &amp; on finish.</span>
           </div>
 
           <div class="table-wrap">
@@ -277,11 +338,11 @@
                 <tr>
                   <th>Row</th>
                   <th>Input Name</th>
-                  <th>Source URL</th>
                   <th>Extracted Name</th>
                   <th>Title</th>
                   <th>Company</th>
                   <th>Location</th>
+                  <th>Source</th>
                   <th>Status</th>
                   <th>Notes</th>
                 </tr>

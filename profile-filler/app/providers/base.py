@@ -1,11 +1,11 @@
-"""Abstract AI provider interface and shared structured-extraction helpers."""
+"""Abstract AI provider interface and shared structured-extraction & web-search helpers."""
 
 from __future__ import annotations
 
 import abc
 import json
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -13,15 +13,36 @@ from app.models import ExtractedProfile
 
 SYSTEM_PROMPT = (
     "You are a precise data-extraction assistant. Given cleaned public webpage text "
-    "and an optional hint name from a spreadsheet, extract the person's profile details.\n"
+    "and optional spreadsheet context hints, extract the person's profile details.\n"
     "Rules:\n"
     "1. Return ONLY a single valid JSON object with keys: "
-    '"name", "title", "company", "location", "confidence", "notes".\n'
+    '"name", "title", "company", "location", "source_url", "confidence", "notes".\n'
     "2. Never fabricate or guess facts not supported by the provided text. "
     "Use null for any field not clearly present.\n"
-    '3. "confidence" must be one of "high", "medium", or "low".\n'
-    '4. "notes" must be a brief (<= 140 chars) factual note on what was found or missing.\n'
-    "5. Do not include markdown fences or commentary outside the JSON object."
+    '3. "source_url" should be the source URL provided.\n'
+    '4. "confidence" must be one of "high", "medium", or "low".\n'
+    '5. "notes" must be a brief (<= 160 chars) factual note on what was found or missing.\n'
+    "6. Do not include markdown fences or commentary outside the JSON object."
+)
+
+WEB_SEARCH_SYSTEM_PROMPT = (
+    "You are a careful public-web research and profile-verification assistant. "
+    "Use your built-in web search tool to find the person's CURRENT professional title, "
+    "current employer/company, and current geographic location from publicly accessible web sources "
+    "(company team/leadership pages, press releases, conference speaker bios, public registries, "
+    "news articles, Wikipedia, GitHub, or indexed public snippets).\n"
+    "Rules:\n"
+    "1. Use the spreadsheet context hints (such as prior employer, prior title, location, or "
+    "industry evidence) and any profile slug ONLY to disambiguate the right individual — do NOT "
+    "blindly copy outdated prior values if public web sources show a newer role, employer, or location.\n"
+    "2. If public web sources do not clearly confirm a field for this specific person, return null "
+    "for that field rather than guessing.\n"
+    "3. Return ONLY a single valid JSON object with keys: "
+    '"name", "title", "company", "location", "source_url", "confidence", "notes".\n'
+    '4. "source_url" must be the primary public URL that verifies the current information (or null if none).\n'
+    '5. "confidence" must be "high" (clear match on current role/employer), "medium" (partial or slightly dated), '
+    'or "low" (ambiguous or unverified).\n'
+    '6. "notes" must be a brief (<= 180 chars) factual summary citing what was verified or whether role/employer changed.'
 )
 
 
@@ -36,17 +57,56 @@ def sanitize_secret(text: str, api_key: str) -> str:
     return text.replace(api_key, "[REDACTED]")
 
 
-def build_user_prompt(input_name: str, url: str, page_text: str) -> str:
+def _format_context_hints(context_hints: Optional[Dict[str, str]]) -> str:
+    if not context_hints:
+        return ""
+    lines = [f"- {k}: {v}" for k, v in context_hints.items() if v and str(v).strip()]
+    if not lines:
+        return ""
+    return "Spreadsheet Context Hints (prior/baseline record for disambiguation):\n" + "\n".join(lines) + "\n"
+
+
+def build_user_prompt(
+    input_name: str,
+    url: str,
+    page_text: str,
+    context_hints: Optional[Dict[str, str]] = None,
+) -> str:
     name_line = input_name.strip() if input_name and input_name.strip() else "(not provided)"
+    hints_block = _format_context_hints(context_hints)
     return (
         f"Spreadsheet Name Hint: {name_line}\n"
-        f"Source URL: {url}\n\n"
+        f"Source URL: {url}\n"
+        f"{hints_block}\n"
         f"Cleaned Public Webpage Content:\n{page_text}\n\n"
-        "Extract JSON with keys: name, title, company, location, confidence, notes."
+        "Extract JSON with keys: name, title, company, location, source_url, confidence, notes."
     )
 
 
-def parse_extracted_profile(raw_text: str) -> ExtractedProfile:
+def build_web_search_prompt(
+    input_name: str,
+    url: str,
+    context_hints: Optional[Dict[str, str]] = None,
+    slug_hint: str = "",
+) -> str:
+    name_line = input_name.strip() if input_name and input_name.strip() else "(not provided)"
+    hints_block = _format_context_hints(context_hints)
+    slug_line = f"URL Disambiguation Hint: {slug_hint}\n" if slug_hint else ""
+    ref_url_line = f"Spreadsheet Reference URL: {url}\n" if url else ""
+    return (
+        f"Candidate / Person Name: {name_line}\n"
+        f"{ref_url_line}"
+        f"{slug_line}"
+        f"{hints_block}\n"
+        "Search public web sources to verify this person's CURRENT job title, CURRENT employer/company, "
+        "and CURRENT location.\n"
+        "Return ONLY valid JSON with keys: name, title, company, location, source_url, confidence, notes."
+    )
+
+
+def parse_extracted_profile(
+    raw_text: str, fallback_source_url: Optional[str] = None
+) -> ExtractedProfile:
     """Parse JSON (tolerating optional markdown fences) and validate with Pydantic."""
     cleaned = raw_text.strip()
     fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
@@ -66,7 +126,10 @@ def parse_extracted_profile(raw_text: str) -> ExtractedProfile:
     if not isinstance(data, dict):
         raise ProviderError("Model response JSON must be an object.")
 
-    return ExtractedProfile.model_validate(data)
+    profile = ExtractedProfile.model_validate(data)
+    if not profile.source_url and fallback_source_url:
+        profile.source_url = fallback_source_url
+    return profile
 
 
 def extract_error_detail(response: httpx.Response, api_key: str) -> str:
@@ -125,8 +188,20 @@ class AIProvider(abc.ABC):
         input_name: str,
         url: str,
         page_text: str,
+        context_hints: Optional[Dict[str, str]] = None,
     ) -> ExtractedProfile:
         """Extract structured profile fields from cleaned public page text."""
+
+    @abc.abstractmethod
+    async def search_and_extract_profile(
+        self,
+        *,
+        input_name: str,
+        url: str = "",
+        context_hints: Optional[Dict[str, str]] = None,
+        slug_hint: str = "",
+    ) -> ExtractedProfile:
+        """Search public web sources via the provider's built-in search tool and extract fields."""
 
     async def _post_openai_compatible(
         self,
@@ -135,6 +210,7 @@ class AIProvider(abc.ABC):
         input_name: str,
         url: str,
         page_text: str,
+        context_hints: Optional[Dict[str, str]] = None,
         extra_headers: Optional[Dict[str, str]] = None,
         use_json_response_format: bool = True,
     ) -> ExtractedProfile:
@@ -152,31 +228,18 @@ class AIProvider(abc.ABC):
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {
                     "role": "user",
-                    "content": build_user_prompt(input_name, url, page_text),
+                    "content": build_user_prompt(
+                        input_name, url, page_text, context_hints=context_hints
+                    ),
                 },
             ],
         }
         if use_json_response_format:
             payload["response_format"] = {"type": "json_object"}
 
-        try:
-            response = await self._client.post(endpoint, headers=headers, json=payload)
-        except httpx.TimeoutException as exc:
-            raise ProviderError(
-                f"{self.provider_id} request timed out after {self.timeout_sec:.0f}s"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise ProviderError(
-                sanitize_secret(f"{self.provider_id} network error: {type(exc).__name__}", self._api_key)
-            ) from exc
-
-        if response.status_code >= 400:
-            raise ProviderError(
-                f"{self.provider_id} API error ({extract_error_detail(response, self._api_key)})"
-            )
+        data = await self._post_json(endpoint, headers=headers, payload=payload)
 
         try:
-            data = response.json()
             content = data["choices"][0]["message"]["content"]
         except Exception as exc:
             raise ProviderError(
@@ -186,4 +249,60 @@ class AIProvider(abc.ABC):
         if not isinstance(content, str) or not content.strip():
             raise ProviderError(f"{self.provider_id} returned empty message content")
 
-        return parse_extracted_profile(content)
+        return parse_extracted_profile(content, fallback_source_url=url or None)
+
+    async def _post_json(
+        self,
+        endpoint: str,
+        *,
+        headers: Dict[str, str],
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        try:
+            response = await self._client.post(endpoint, headers=headers, json=payload)
+        except httpx.TimeoutException as exc:
+            raise ProviderError(
+                f"{self.provider_id} request timed out after {self.timeout_sec:.0f}s"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(
+                sanitize_secret(
+                    f"{self.provider_id} network error: {type(exc).__name__}",
+                    self._api_key,
+                )
+            ) from exc
+
+        if response.status_code >= 400:
+            raise ProviderError(
+                f"{self.provider_id} API error ({extract_error_detail(response, self._api_key)})"
+            )
+
+        try:
+            data = response.json()
+        except Exception as exc:
+            raise ProviderError(
+                f"{self.provider_id} returned a non-JSON API response"
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise ProviderError(f"{self.provider_id} returned an unexpected payload type")
+        return data
+
+
+def first_citation_url(citations: List[Any]) -> Optional[str]:
+    """Return the first valid http(s) URL from a list of string or dict citations."""
+    for item in citations:
+        if isinstance(item, str) and item.startswith(("http://", "https://")):
+            return item
+        if isinstance(item, dict):
+            for key in ("url", "uri", "source_url"):
+                val = item.get(key)
+                if isinstance(val, str) and val.startswith(("http://", "https://")):
+                    return val
+            nested = item.get("url_citation") or item.get("web")
+            if isinstance(nested, dict):
+                for key in ("url", "uri"):
+                    val = nested.get(key)
+                    if isinstance(val, str) and val.startswith(("http://", "https://")):
+                        return val
+    return None

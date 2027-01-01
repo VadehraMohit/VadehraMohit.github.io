@@ -1,10 +1,11 @@
-"""End-to-end API tests covering upload, SSE progress, cancel, and Excel download."""
+"""End-to-end API tests covering upload, web search, pilot + resume, SSE, cancel, and download."""
 
 from __future__ import annotations
 
 import asyncio
 from io import BytesIO
 from pathlib import Path
+from typing import Dict, Optional
 
 import httpx
 import openpyxl
@@ -47,14 +48,40 @@ class _MockFetcher:
 class _MockProvider(AIProvider):
     provider_id = "gemini"
 
-    async def extract_profile(self, *, input_name: str, url: str, page_text: str) -> ExtractedProfile:
+    async def extract_profile(
+        self,
+        *,
+        input_name: str,
+        url: str,
+        page_text: str,
+        context_hints: Optional[Dict[str, str]] = None,
+    ) -> ExtractedProfile:
         return ExtractedProfile(
             name=input_name,
             title="Director of Engineering",
             company="Horizon AI",
             location="Melbourne, AU",
+            source_url=url,
             confidence="high",
             notes="Verified on public bio",
+        )
+
+    async def search_and_extract_profile(
+        self,
+        *,
+        input_name: str,
+        url: str = "",
+        context_hints: Optional[Dict[str, str]] = None,
+        slug_hint: str = "",
+    ) -> ExtractedProfile:
+        return ExtractedProfile(
+            name=input_name,
+            title="VP Offshore Wind",
+            company="Pacific Wind Energy",
+            location="San Francisco, CA",
+            source_url="https://pacificwind.example/leadership",
+            confidence="high",
+            notes="Verified via public web search",
         )
 
 
@@ -75,8 +102,9 @@ async def test_health_providers_and_ui_endpoints(tmp_path: Path) -> None:
 
         providers = await client.get("/api/providers")
         assert providers.status_code == 200
-        ids = [p["id"] for p in providers.json()]
-        assert ids == ["openai", "grok", "gemini", "openrouter"]
+        body = providers.json()
+        assert [p["id"] for p in body] == ["openai", "grok", "gemini", "openrouter"]
+        assert all(p["supports_web_search"] is True for p in body)
 
         sample = await client.get("/api/sample")
         assert sample.status_code == 200
@@ -108,8 +136,8 @@ async def test_upload_rejects_non_xlsx(tmp_path: Path) -> None:
 async def test_full_upload_start_sse_and_download_flow(tmp_path: Path) -> None:
     manager = JobManager(
         jobs_root=tmp_path / "jobs",
-        fetcher_factory=lambda _req: _MockFetcher(delay_sec=0.02),  # type: ignore[arg-type]
-        provider_factory=lambda req, key: _MockProvider(api_key=key, model=req.model),
+        fetcher_factory=lambda _s: _MockFetcher(delay_sec=0.02),  # type: ignore[arg-type]
+        provider_factory=lambda _pid, key, model, _t: _MockProvider(api_key=key, model=model),
     )
     app = create_app(job_manager=manager)
     secret_key = "AIza-api-test-secret"
@@ -137,8 +165,6 @@ async def test_full_upload_start_sse_and_download_flow(tmp_path: Path) -> None:
         assert up.status_code == 200
         up_data = up.json()
         job_id = up_data["job_id"]
-        assert up_data["sheets"][0]["detected_name_column"] == "Full Name"
-        assert up_data["sheets"][0]["detected_url_column"] == "Profile URL"
 
         start = await client.post(
             f"/api/jobs/{job_id}/start",
@@ -146,6 +172,7 @@ async def test_full_upload_start_sse_and_download_flow(tmp_path: Path) -> None:
                 "sheet_name": up_data["default_sheet"],
                 "name_column": "Full Name",
                 "url_column": "Profile URL",
+                "enrichment_mode": "direct_fetch",
                 "provider": "gemini",
                 "model": "gemini-2.5-flash",
                 "api_key": secret_key,
@@ -156,7 +183,6 @@ async def test_full_upload_start_sse_and_download_flow(tmp_path: Path) -> None:
         assert start.status_code == 200
         assert secret_key not in start.text
 
-        # Consume live SSE progress stream until done
         sse_events: list[str] = []
         async with client.stream("GET", f"/api/jobs/{job_id}/events") as stream:
             assert stream.status_code == 200
@@ -185,11 +211,131 @@ async def test_full_upload_start_sse_and_download_flow(tmp_path: Path) -> None:
         wb = openpyxl.load_workbook(BytesIO(dl.content))
         try:
             ws = wb["Contacts"]
-            assert ws.cell(row=2, column=3).value == "Priya Nair"
-            assert ws.cell(row=2, column=4).value == "Director of Engineering"
-            assert ws.cell(row=2, column=5).value == "Horizon AI"
-            assert ws.cell(row=2, column=6).value == "Melbourne, AU"
-            assert ws.cell(row=3, column=8).value == "blocked"
+            headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
+            col = {h: i + 1 for i, h in enumerate(headers)}
+            assert ws.cell(row=2, column=col["Extracted Name"]).value == "Priya Nair"
+            assert ws.cell(row=2, column=col["Extracted Title"]).value == "Director of Engineering"
+            assert ws.cell(row=2, column=col["Extracted Company"]).value == "Horizon AI"
+            assert ws.cell(row=2, column=col["Extracted Location"]).value == "Melbourne, AU"
+            assert ws.cell(row=2, column=col["Source URL"]).value == "https://example.org/priya"
+            assert ws.cell(row=3, column=col["Extraction Status"]).value == "blocked"
+        finally:
+            wb.close()
+
+
+@pytest.mark.asyncio
+async def test_pilot_batch_then_resume_endpoint_with_target_mapping(tmp_path: Path) -> None:
+    manager = JobManager(
+        jobs_root=tmp_path / "jobs",
+        fetcher_factory=lambda _s: _MockFetcher(),  # type: ignore[arg-type]
+        provider_factory=lambda _pid, key, model, _t: _MockProvider(api_key=key, model=model),
+    )
+    app = create_app(job_manager=manager)
+
+    xlsx_bytes = build_xlsx_bytes(
+        headers=[
+            "Candidate",
+            "JobAdder employer",
+            "Location found",
+            "Job title found",
+            "Employer found",
+            "JobAdder LinkedIn",
+        ],
+        rows=[
+            [
+                "Candidate A",
+                "Old Wind Co",
+                None,
+                None,
+                None,
+                "https://www.linkedin.com/in/candidate-a",
+            ],
+            [
+                "Candidate B",
+                "Old Solar Co",
+                None,
+                None,
+                None,
+                "https://www.linkedin.com/recruiter/profile/555,PTS,PTS",
+            ],
+        ],
+        sheet_name="US",
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        up = await client.post(
+            "/api/upload",
+            files={"file": ("candidates.xlsx", xlsx_bytes, "application/octet-stream")},
+        )
+        assert up.status_code == 200
+        up_data = up.json()
+        job_id = up_data["job_id"]
+        sheet = up_data["sheets"][0]
+        assert sheet["recommended_enrichment_mode"] == "web_search"
+        assert sheet["detected_target_columns"]["location"] == "Location found"
+
+        # Pilot run: max_rows=1
+        start = await client.post(
+            f"/api/jobs/{job_id}/start",
+            json={
+                "sheet_name": "US",
+                "name_column": "Candidate",
+                "url_column": "JobAdder LinkedIn",
+                "context_columns": ["JobAdder employer"],
+                "target_columns": {
+                    "name": "__skip__",
+                    "title": "Job title found",
+                    "company": "Employer found",
+                    "location": "Location found",
+                },
+                "enrichment_mode": "web_search",
+                "provider": "gemini",
+                "model": "gemini-2.5-flash",
+                "api_key": "AIza-pilot",
+                "max_rows": 1,
+                "delay_min_sec": 0.0,
+                "delay_max_sec": 0.0,
+            },
+        )
+        assert start.status_code == 200
+
+        async with client.stream("GET", f"/api/jobs/{job_id}/events") as stream:
+            async for line in stream.aiter_lines():
+                if line.startswith("event:") and line.split(":", 1)[1].strip() == "done":
+                    break
+
+        mid = (await client.get(f"/api/jobs/{job_id}")).json()
+        assert mid["stats"]["succeeded"] == 1
+        assert mid["stats"]["pending"] == 1
+        assert mid["can_resume"] is True
+
+        # Resume remaining pending row via /resume
+        res = await client.post(
+            f"/api/jobs/{job_id}/resume",
+            json={"api_key": "AIza-resume"},
+        )
+        assert res.status_code == 200
+        assert "AIza-resume" not in res.text
+
+        async with client.stream("GET", f"/api/jobs/{job_id}/events") as stream:
+            async for line in stream.aiter_lines():
+                if line.startswith("event:") and line.split(":", 1)[1].strip() == "done":
+                    break
+
+        done = (await client.get(f"/api/jobs/{job_id}")).json()
+        assert done["stats"]["succeeded"] == 2
+        assert done["stats"]["pending"] == 0
+        assert done["can_resume"] is False
+
+        dl = await client.get(f"/api/jobs/{job_id}/download")
+        wb = openpyxl.load_workbook(BytesIO(dl.content))
+        try:
+            ws = wb["US"]
+            assert ws.cell(row=2, column=3).value == "San Francisco, CA"
+            assert ws.cell(row=2, column=4).value == "VP Offshore Wind"
+            assert ws.cell(row=2, column=5).value == "Pacific Wind Energy"
+            assert ws.cell(row=3, column=3).value == "San Francisco, CA"
         finally:
             wb.close()
 
@@ -198,8 +344,8 @@ async def test_full_upload_start_sse_and_download_flow(tmp_path: Path) -> None:
 async def test_cancel_endpoint_returns_cancelled_and_downloadable_partial(tmp_path: Path) -> None:
     manager = JobManager(
         jobs_root=tmp_path / "jobs",
-        fetcher_factory=lambda _req: _MockFetcher(delay_sec=0.15),  # type: ignore[arg-type]
-        provider_factory=lambda req, key: _MockProvider(api_key=key, model=req.model),
+        fetcher_factory=lambda _s: _MockFetcher(delay_sec=0.15),  # type: ignore[arg-type]
+        provider_factory=lambda _pid, key, model, _t: _MockProvider(api_key=key, model=model),
     )
     app = create_app(job_manager=manager)
 
@@ -222,6 +368,7 @@ async def test_cancel_endpoint_returns_cancelled_and_downloadable_partial(tmp_pa
                 "sheet_name": "Contacts",
                 "name_column": "Full Name",
                 "url_column": "Profile URL",
+                "enrichment_mode": "direct_fetch",
                 "provider": "gemini",
                 "model": "gemini-2.5-flash",
                 "api_key": "AIza-cancel-key",
@@ -234,6 +381,7 @@ async def test_cancel_endpoint_returns_cancelled_and_downloadable_partial(tmp_pa
         cancel = await client.post(f"/api/jobs/{job_id}/cancel")
         assert cancel.status_code == 200
         assert cancel.json()["status"] == "cancelled"
+        assert cancel.json()["can_resume"] is True
 
         dl = await client.get(f"/api/jobs/{job_id}/download")
         assert dl.status_code == 200

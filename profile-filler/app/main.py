@@ -21,6 +21,7 @@ from app.config import (
 from app.models import (
     JobSnapshot,
     ProviderInfo,
+    ResumeJobRequest,
     StartJobRequest,
     UploadResponse,
 )
@@ -43,7 +44,7 @@ def create_app(job_manager: Optional[JobManager] = None) -> FastAPI:
 
     app = FastAPI(
         title="Profile Filler",
-        description="Local, AI-agnostic profile extraction tool for Excel workbooks.",
+        description="Local, AI-agnostic profile extraction & public web-search enrichment tool for Excel workbooks.",
         version=__version__,
         lifespan=lifespan,
     )
@@ -79,6 +80,7 @@ def create_app(job_manager: Optional[JobManager] = None) -> FastAPI:
                 default_model=spec.default_model,
                 models=list(spec.models),
                 supports_custom_model=spec.supports_custom_model,
+                supports_web_search=True,
             )
             for spec in list_provider_specs()
         ]
@@ -137,6 +139,20 @@ def create_app(job_manager: Optional[JobManager] = None) -> FastAPI:
         mgr: JobManager = request.app.state.job_manager
         try:
             return await mgr.start_job(job_id, payload)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/resume", response_model=JobSnapshot)
+    async def resume_job(
+        job_id: str, payload: ResumeJobRequest, request: Request
+    ) -> JobSnapshot:
+        mgr: JobManager = request.app.state.job_manager
+        try:
+            return await mgr.resume_job(job_id, payload)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:

@@ -1,4 +1,4 @@
-"""Tests for polite public-page fetching, robots.txt, backoff, pacing, and block detection."""
+"""Tests for polite public-page fetching, robots.txt, backoff, pacing, wall & LinkedIn detection."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from app.fetcher import (
     PoliteFetcher,
     detect_block_or_wall,
     extract_clean_page_text,
+    extract_url_slug_hint,
+    is_likely_login_walled_url,
     normalize_url,
 )
 from app.models import FetchOutcome
@@ -23,6 +25,29 @@ def test_normalize_url() -> None:
     assert normalize_url("") is None
     assert normalize_url("not a url") is None
     assert normalize_url("ftp://example.com/file") is None
+
+
+def test_login_walled_url_and_slug_hint_helpers() -> None:
+    walled_in, reason_in = is_likely_login_walled_url(
+        "https://www.linkedin.com/in/jane-doe-12345"
+    )
+    assert walled_in is True
+    assert "linkedin" in reason_in.lower()
+    assert "jane-doe-12345" in extract_url_slug_hint(
+        "https://www.linkedin.com/in/jane-doe-12345"
+    )
+
+    walled_rec, reason_rec = is_likely_login_walled_url(
+        "https://www.linkedin.com/recruiter/profile/16053064346,PTS,PTS"
+    )
+    assert walled_rec is True
+    assert "recruiter" in reason_rec.lower()
+    assert "recruiter" in extract_url_slug_hint(
+        "https://www.linkedin.com/recruiter/profile/16053064346,PTS,PTS"
+    ).lower()
+
+    walled_pub, _ = is_likely_login_walled_url("https://en.wikipedia.org/wiki/Ada_Lovelace")
+    assert walled_pub is False
 
 
 def test_extract_clean_page_text_strips_scripts_and_keeps_metadata() -> None:

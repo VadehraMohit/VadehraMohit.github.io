@@ -1,4 +1,4 @@
-"""Pydantic domain models for extraction, fetching, jobs, and API payloads."""
+"""Pydantic domain models for extraction, fetching, web search, jobs, and API payloads."""
 
 from __future__ import annotations
 
@@ -6,7 +6,12 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+
+EnrichmentMode = Literal["auto", "web_search", "direct_fetch"]
+
+APPEND_TARGET = "__append__"
+SKIP_TARGET = "__skip__"
 
 
 def utc_now_iso() -> str:
@@ -43,6 +48,10 @@ class ExtractedProfile(BaseModel):
     location: Optional[str] = Field(
         default=None, description="City, region, or country"
     )
+    source_url: Optional[str] = Field(
+        default=None,
+        description="Public source URL verifying the extracted profile information",
+    )
     confidence: Literal["high", "medium", "low"] = Field(
         default="low", description="Extraction confidence rating"
     )
@@ -50,13 +59,13 @@ class ExtractedProfile(BaseModel):
         default="", description="Brief factual note about evidence or gaps"
     )
 
-    @field_validator("name", "title", "company", "location", mode="before")
+    @field_validator("name", "title", "company", "location", "source_url", mode="before")
     @classmethod
     def _empty_to_none(cls, value: Any) -> Optional[str]:
         if value is None:
             return None
         text = str(value).strip()
-        if not text or text.lower() in {"null", "none", "n/a", "unknown"}:
+        if not text or text.lower() in {"null", "none", "n/a", "unknown", "not found"}:
             return None
         return text
 
@@ -76,6 +85,29 @@ class ExtractedProfile(BaseModel):
         if value is None:
             return ""
         return str(value).strip()
+
+
+class TargetColumnMapping(BaseModel):
+    """Controls where each extracted field is written in the output Excel workbook.
+
+    Each value may be:
+    - '__append__' (default): append/update the standard 'Extracted ...' column
+    - '__skip__': omit writing this field
+    - An existing column header name in the target worksheet (e.g. 'Location found')
+    """
+
+    name: str = Field(default=APPEND_TARGET)
+    title: str = Field(default=APPEND_TARGET)
+    company: str = Field(default=APPEND_TARGET)
+    location: str = Field(default=APPEND_TARGET)
+
+    @field_validator("name", "title", "company", "location", mode="before")
+    @classmethod
+    def _normalize_target(cls, value: Any) -> str:
+        if value is None:
+            return APPEND_TARGET
+        text = str(value).strip()
+        return text if text else APPEND_TARGET
 
 
 class FetchOutcome(str, Enum):
@@ -104,15 +136,18 @@ class RowResult(BaseModel):
     row_index: int  # 1-based Excel data row number (row 2 = first data row under header)
     input_name: str = ""
     input_url: str = ""
+    context_hints: Dict[str, str] = Field(default_factory=dict)
     status: RowStatus = RowStatus.PENDING
     extracted_name: Optional[str] = None
     extracted_title: Optional[str] = None
     extracted_company: Optional[str] = None
     extracted_location: Optional[str] = None
+    source_url: Optional[str] = None
     confidence: Optional[Literal["high", "medium", "low"]] = None
     notes: str = ""
     http_status: Optional[int] = None
     fetch_method: Optional[str] = None
+    enrichment_method: Optional[str] = None
     duration_ms: Optional[int] = None
     updated_at: Optional[str] = None
 
@@ -122,7 +157,10 @@ class StartJobRequest(BaseModel):
 
     sheet_name: Optional[str] = None
     name_column: Optional[str] = None
-    url_column: str = Field(..., min_length=1)
+    url_column: Optional[str] = None
+    context_columns: List[str] = Field(default_factory=list)
+    target_columns: TargetColumnMapping = Field(default_factory=TargetColumnMapping)
+    enrichment_mode: EnrichmentMode = Field(default="auto")
     provider: Literal["openai", "grok", "gemini", "openrouter"]
     model: str = Field(..., min_length=1, max_length=128)
     api_key: SecretStr = Field(..., description="BYO API key kept strictly in memory")
@@ -132,6 +170,8 @@ class StartJobRequest(BaseModel):
     use_playwright_fallback: bool = Field(default=False)
     row_timeout_sec: float = Field(default=45.0, ge=5.0, le=180.0)
     max_retries: int = Field(default=3, ge=0, le=5)
+    max_rows: int = Field(default=0, ge=0, le=100000)
+    excel_flush_interval: int = Field(default=10, ge=1, le=500)
 
     @field_validator("api_key")
     @classmethod
@@ -148,6 +188,40 @@ class StartJobRequest(BaseModel):
             return min_val
         return value
 
+    @model_validator(mode="after")
+    def _validate_inputs_for_mode(self) -> "StartJobRequest":
+        has_url = bool(self.url_column and self.url_column.strip())
+        has_name = bool(self.name_column and self.name_column.strip())
+        if self.enrichment_mode == "direct_fetch" and not has_url:
+            raise ValueError("URL column is required in Direct Fetch mode.")
+        if not has_url and not has_name:
+            raise ValueError("Select at least a URL column or a Name column.")
+        return self
+
+
+class ResumeJobRequest(BaseModel):
+    """Resume a cancelled, failed, or pilot-limited job from its last checkpoint."""
+
+    api_key: SecretStr = Field(..., description="BYO API key re-supplied in memory only")
+    provider: Optional[Literal["openai", "grok", "gemini", "openrouter"]] = None
+    model: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    enrichment_mode: Optional[EnrichmentMode] = None
+    max_rows: Optional[int] = Field(default=None, ge=0, le=100000)
+    excel_flush_interval: Optional[int] = Field(default=None, ge=1, le=500)
+    delay_min_sec: Optional[float] = Field(default=None, ge=0.0, le=60.0)
+    delay_max_sec: Optional[float] = Field(default=None, ge=0.0, le=120.0)
+    respect_robots_txt: Optional[bool] = None
+    use_playwright_fallback: Optional[bool] = None
+    row_timeout_sec: Optional[float] = Field(default=None, ge=5.0, le=180.0)
+    max_retries: Optional[int] = Field(default=None, ge=0, le=5)
+
+    @field_validator("api_key")
+    @classmethod
+    def _non_empty_key(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().strip():
+            raise ValueError("API key must not be empty")
+        return value
+
 
 class JobStats(BaseModel):
     total: int = 0
@@ -159,6 +233,19 @@ class JobStats(BaseModel):
     pending: int = 0
 
 
+class JobRunSettings(BaseModel):
+    """Non-secret runtime parameters persisted in checkpoint.json to support seamless resume."""
+
+    delay_min_sec: float = 2.0
+    delay_max_sec: float = 4.5
+    respect_robots_txt: bool = True
+    use_playwright_fallback: bool = False
+    row_timeout_sec: float = 45.0
+    max_retries: int = 3
+    max_rows: int = 0
+    excel_flush_interval: int = 10
+
+
 class JobSnapshot(BaseModel):
     """Public, secret-free snapshot of a job's state."""
 
@@ -167,13 +254,18 @@ class JobSnapshot(BaseModel):
     sheet_name: str
     name_column: Optional[str] = None
     url_column: Optional[str] = None
+    context_columns: List[str] = Field(default_factory=list)
+    target_columns: TargetColumnMapping = Field(default_factory=TargetColumnMapping)
+    enrichment_mode: EnrichmentMode = "auto"
     provider: Optional[str] = None
     model: Optional[str] = None
+    settings: JobRunSettings = Field(default_factory=JobRunSettings)
     status: JobStatus = JobStatus.UPLOADED
     created_at: str = Field(default_factory=utc_now_iso)
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
     has_output: bool = False
+    can_resume: bool = False
     error_message: Optional[str] = None
     stats: JobStats = Field(default_factory=JobStats)
     rows: List[RowResult] = Field(default_factory=list)
@@ -185,6 +277,11 @@ class SheetInspection(BaseModel):
     row_count: int
     detected_name_column: Optional[str] = None
     detected_url_column: Optional[str] = None
+    detected_context_columns: List[str] = Field(default_factory=list)
+    detected_target_columns: Dict[str, Optional[str]] = Field(default_factory=dict)
+    empty_columns: List[str] = Field(default_factory=list)
+    linkedin_url_ratio: float = 0.0
+    recommended_enrichment_mode: EnrichmentMode = "auto"
     preview_rows: List[Dict[str, str]] = Field(default_factory=list)
 
 
@@ -204,3 +301,4 @@ class ProviderInfo(BaseModel):
     default_model: str
     models: List[str]
     supports_custom_model: bool = True
+    supports_web_search: bool = True

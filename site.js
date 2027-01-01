@@ -5,7 +5,13 @@
   const btn = document.getElementById('menu-btn');
   const panel = document.getElementById('mobile-nav');
   if (btn && panel) {
-    const setOpen = (open) => { btn.setAttribute('aria-expanded', String(open)); panel.hidden = !open; btn.querySelector('.menu-btn-label').textContent = open ? 'Close' : 'Menu'; };
+    const setOpen = (open) => {
+      btn.setAttribute('aria-expanded', String(open));
+      panel.hidden = !open;
+      btn.querySelector('.menu-btn-label').textContent = open ? 'Close' : 'Menu';
+      document.body.style.overflow = open ? 'hidden' : '';
+      if (open) panel.querySelector('a')?.focus();
+    };
     btn.addEventListener('click', () => setOpen(panel.hidden));
     panel.addEventListener('click', (e) => { if (e.target.closest('a')) setOpen(false); });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !panel.hidden) { setOpen(false); btn.focus(); } });
@@ -31,7 +37,14 @@
   if ('IntersectionObserver' in window && sections.length) {
     const spy = new IntersectionObserver((entries) => {
       entries.forEach((en) => {
-        if (en.isIntersecting) links.forEach((a) => a.classList.toggle('active', a.dataset.nav === en.target.id));
+        if (en.isIntersecting) {
+          links.forEach((a) => {
+            const active = a.dataset.nav === en.target.id;
+            a.classList.toggle('active', active);
+            if (active) a.setAttribute('aria-current', 'true');
+            else a.removeAttribute('aria-current');
+          });
+        }
       });
     }, { rootMargin: '-40% 0px -55% 0px' });
     sections.forEach((s) => spy.observe(s));
